@@ -27,6 +27,7 @@ folder can also be given on the command line: `godot --path . -- /path/to/clip.j
 | [ / ] | sharpen less / more (0 = off; 0.5 is light). Also the `sharpen` property and a slider in the debug panel |
 | H | toggle HUD |
 | Home | restart |
+| L | loop on / off (on by default): at the end, start again; a folder goes back to its first file. Off: stops at the end, and Space plays it again from the start |
 | Mouse wheel | scrub by 1/4 frame |
 | Ctrl + mouse wheel | zoom in / out at the cursor (up to 32x) |
 | + / - | zoom in / out at the centre |
@@ -52,7 +53,9 @@ are clean cuts and the result looks the same as playing the assembled file. Load
 runs in the background with progress on screen and in the console. The HUD shows which
 file is playing; **PageUp / PageDown** jump between files; the debug timeline marks
 where each file starts. Edits work on the joined clip, and **Save as** writes it as one
-file. Looping files play once inside a folder.
+file. Looping files play once inside a folder. With loop on (the default, L toggles it) the
+folder plays through and then starts again from its first file; with it off,
+playback stops after the last file.
 
 ## Black bars and greyscale files
 
