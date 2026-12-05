@@ -24,7 +24,7 @@ extends Control
 @export_range(0.05, 2.0, 0.05) var render_scale := 1.0  ## multiplier when render_width is 0
 @export var speed := 1.0                         ## playback speed, negative plays backwards
 @export var playing := true
-@export var loop := true
+@export var loop := true                         ## at the end, start again (a folder: back to its first file); L toggles
 @export var tile_cap := 1024                     ## max blobs per 16x16 tile (raise if HUD shows overflow)
 @export var smooth_filter := true                ## linear upscaling of the rendered texture on screen
 @export var show_hud := true
@@ -496,7 +496,8 @@ func _update_hud() -> void:
 	lines.append("%s%s   t %.3f / %.3f s   source frame %.2f   speed %sx  %s" % [
 		jyvw_path.get_file() + ("/" if not file.segments.is_empty() else ""),
 		" (looping clip)" if file.loop else "", time, file.duration,
-		time / frame_dt if frame_dt > 0 else 0.0, str(snappedf(speed, 0.0001)), "playing" if playing else "paused"])
+		time / frame_dt if frame_dt > 0 else 0.0, str(snappedf(speed, 0.0001)),
+		("playing" if playing else "paused") + ("   loop" if loop else "   stops at end")])
 	lines.append("render %dx%d (%s)   source %dx%d   display %d fps" % [
 		_render_size.x, _render_size.y,
 		"fixed" if render_width > 0 else "window x%.2f" % render_scale,
@@ -522,7 +523,7 @@ func _update_hud() -> void:
 			file.deleted.size(), file.edit_count()])
 	if _message_time > 0.0:
 		lines.append(_message)
-	lines.append("Space play  <-/-> step (Shift fine)  Up/Down speed  R reverse  1-6/0 res  F filter  [ ] sharpen  C picture  H hud  wheel scrub  Ctrl+wheel or +/- zoom, middle/right-drag pan, Z reset  D debug  P panel")
+	lines.append("Space play  <-/-> step (Shift fine)  Up/Down speed  R reverse  L loop  1-6/0 res  F filter  [ ] sharpen  C picture  H hud  wheel scrub  Ctrl+wheel or +/- zoom, middle/right-drag pan, Z reset  D debug  P panel")
 	_hud.text = "\n".join(lines)
 
 
@@ -542,6 +543,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		match event.keycode:
 			KEY_SPACE:
 				playing = not playing
+				# stopped at the end with loop off: Space plays it again from the start
+				if playing and not loop and not file.is_still():
+					if speed > 0.0 and time >= file.duration:
+						_seek(0.0)
+					elif speed < 0.0 and time <= 0.0:
+						_seek(file.duration)
 			KEY_RIGHT:
 				_seek(time + frame_dt * (0.1 if fine else 1.0))
 			KEY_LEFT:
@@ -554,6 +561,11 @@ func _unhandled_input(event: InputEvent) -> void:
 				speed = -speed
 			KEY_HOME:
 				_seek(0.0)
+			KEY_L:
+				loop = not loop
+				var strWhat := "the folder" if not file.segments.is_empty() else "the clip"
+				_flash_message("Loop on: after the end of %s, back to the start" % strWhat if loop
+					else "Loop off: stops at the end of %s" % strWhat)
 			KEY_PAGEUP, KEY_PAGEDOWN:
 				if not file.segments.is_empty():
 					var k := file.segment_at(time) + (1 if event.keycode == KEY_PAGEDOWN else -1)
