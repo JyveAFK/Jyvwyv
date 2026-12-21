@@ -253,7 +253,7 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.m
 
 // ---------------------------------------------------------------- file format
 // .jyvw v3: "JYVW" + 48-byte header, then one compressed block of columns
-// (struct of arrays). See jyvenc/io.py save()/_load_v3().
+// (struct of arrays). See Encode/jyvenc/io.py save()/_load_v3().
 const TICKS = 10000;
 const HEADER = 52;
 
@@ -323,7 +323,7 @@ async function parseJyvw(buf) {
   const parent = i32(n);
   const gcols = [];
   for (let k = 0; k < 9; k++) gcols.push(f32(G));
-  // light track (flag bit 2): flashes drawn as lighting over the blobs (jyvenc/jyvenc/light.py)
+  // light track (flag bit 2): flashes drawn as lighting over the blobs (Encode/jyvenc/light.py)
   let light = null;
   if (h.flags & 4) {
     const K = dv.getUint32(pos, true), gw = dv.getUint32(pos + 4, true), gh = dv.getUint32(pos + 8, true);
@@ -362,7 +362,7 @@ gl.getExtension("EXT_color_buffer_float");
 const maxSide = Math.min(8192, gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
 
 // Every pass draws each blob as one instanced quad. The common GLSL below slices
-// a blob at uTime (same maths as jyvenc/model.py slice_at). The image pass adds
+// a blob at uTime (same maths as Encode/jyvenc/model.py slice_at). The image pass adds
 // (rgb * w, w) into a float buffer and a resolve pass divides by total weight;
 // the debug passes reuse the same slice.
 const colourGLSL = /* glsl */`

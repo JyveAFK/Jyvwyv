@@ -2,7 +2,7 @@
 #version 450
 
 // Pass 1: slice every blob at time t and bin it into the screen tiles it covers.
-// One thread per blob. Mirrors jyvenc/model.py slice_at() exactly.
+// One thread per blob. Mirrors Encode/jyvenc/model.py slice_at() exactly.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 

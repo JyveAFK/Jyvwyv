@@ -6,17 +6,22 @@ volume at one moment, so the same file plays at **any resolution, any frame rate
 and any speed**: slow motion and frame stepping blend smoothly between source
 frames instead of repeating them.
 
-The Godot player (`jyvw_player`) plays `.jyvw` files on the GPU. This folder is
-the encoder plus a reference player and tools.
+The Godot player (`../Player`) plays `.jyvw` files on the GPU, and the web player
+(`../jyvw_web`) plays them in a browser. This folder is the encoder plus a
+reference player and tools.
 
 ```
 analyze.py  video / GIF  ->  suggested encode.py settings        (quick: samples the video)
 encode.py   video / GIF / image / folder of images  ->  .jyvw   (slow: fits blobs by optimisation)
 shrink.py   .jyvw  ->  smaller .jyvw                             (no source video needed)
 play.py     .jyvw  ->  mp4 / png / frame folder                  (reference player, any res/fps/speed)
-jyvenc/    model.py (blob maths), render.py (renderer), io.py (frame loading + file format)
+assemble.py scene files  ->  one .jyvw                            (joins scenes end to end)
+stream.py   .jyvw  ->  short parts + manifest.json               (for streaming to the web player)
+jyvenc/     model.py (blob maths), render.py (renderer), io.py (frame loading + file format),
+            prep.py, light.py, analyze.py, assemble.py, stream.py (see ../CODEMAP.md)
 tools/      eval_jyvw.py      quality per second vs the source, incl. dark areas
-            make_test_clip.py / make_dark_clip.py / make_loop_clip.py   synthetic test clips
+            check_gpu.py / compare_devices.py   renderer and GPU-vs-CPU checks
+            make_test_clip.py / make_dark_clip.py / make_loop_clip.py / make_pan_clip.py   synthetic test clips
 ```
 
 ---
@@ -43,7 +48,7 @@ python --version
 ### Optional: a virtual environment
 
 Keeps the packages separate from anything else on your machine. From the
-`jyvenc` folder:
+encoder folder (`Encode` in the repository, `jyvenc` in a downloaded build):
 
 ```
 python -m venv .venv
@@ -479,7 +484,7 @@ python stream.py film.jyvw film_stream/ --base64        # parts as text, for tex
   stream folder if that's all you have.
 
 Hosting the player and the streams on your own site: see the web player's
-README (`jyvw_web/README.md`).
+README (`../jyvw_web/README.md`).
 
 ### Shaky footage and animation on twos
 
@@ -560,8 +565,7 @@ fireballs or sparks would need blobs of their own, which this doesn't add yet.
 The log has a `[flash]` line for each flash with its quality from the blobs
 alone and with lighting. `scenes.json` lists the flashes, so `--only` runs and
 `analyze.py --per-scene --flashes` batch files handle them the same way. The
-Godot player and `play.py` draw the light track; players without it (the web
-player, for now) show the scene without the flash.
+Godot player, the web player and `play.py` all draw the light track.
 
 ### Animation with big steps between drawings: `--poses`
 
@@ -987,7 +991,6 @@ Suggestions discussed but not built yet, kept here as a reminder.
   video from the audio clock: `stream.py --audio`, `encode.py --audio`,
   optionally audio inside the `.jyvw`, and `assemble.py` keeping the audio in
   step when scenes are reordered.
-- **Colour adjustments in the web player**, once the Godot version looks right.
 - **Overlay blobs for detailed flashes and fireballs**, if the light track
   (`--flash`) and `--transients` aren't enough on real footage.
 - **Better first motion guesses** from a learned optical-flow model (RAFT)

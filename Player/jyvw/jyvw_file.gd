@@ -1,8 +1,8 @@
 class_name JyvwFile
 extends RefCounted
-## Reads a .jyvw (JyveWyve space-time splat video) file written by jyvenc/encode.py.
+## Reads a .jyvw (JyveWyve space-time splat video) file written by Encode/encode.py.
 ## Version 3 is the current format; version 2 and legacy .stsp files also load.
-## The full format description is at the top of jyvenc/jyvenc/io.py.
+## The full format description is at the top of Encode/jyvenc/io.py.
 ##
 ## Whatever the version, the blobs end up in one layout that goes straight to the
 ## GPU (`gpu_bytes`): one column per value, N = blob count:
@@ -48,7 +48,7 @@ var _t0_rel := PackedFloat32Array()      ## v3 t0 - t_start as stored
 
 var _field_col := {}                     ## full-record field -> column
 
-## Light track (flashes drawn as lighting over the blobs, see jyvenc/jyvenc/light.py):
+## Light track (flashes drawn as lighting over the blobs, see Encode/jyvenc/light.py):
 ## keys of a gw x gh grid of gain rgb + offset rgb, interpolated in time.
 var light_gw := 0                        ## 0 = no light track
 var light_gh := 0
@@ -736,7 +736,7 @@ func _light_to_bytes() -> PackedByteArray:
 
 
 ## Write a version-3 .jyvw with the edits and without the deleted blobs (same layout
-## and compression as jyvenc/io.py save()). Returns "" on success or an error message.
+## and compression as Encode/jyvenc/io.py save()). Returns "" on success or an error message.
 func save_as(out_path: String) -> String:
 	var t_begin := Time.get_ticks_msec()
 	var keep := PackedInt32Array()
@@ -893,7 +893,7 @@ static func folder_entries(dir: String) -> Dictionary:
 
 
 ## Every file in a folder joined end to end into one clip (see folder_entries for the
-## order). Each file keeps to its own slot, as in jyvenc/assemble.py, so the joins
+## order). Each file keeps to its own slot, as in Encode/jyvenc/assemble.py, so the joins
 ## are clean cuts. progress.call(text) is called as files load (from any thread).
 static func load_folder(dir: String, progress := Callable()) -> JyvwFile:
 	var t_begin := Time.get_ticks_msec()

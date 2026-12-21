@@ -1,6 +1,6 @@
 # JyveWyve Player (Godot 4.4+)
 
-Plays `.jyvw` (JyveWyve) space-time splat files from `jyvenc/encode.py` on the GPU, at any
+Plays `.jyvw` (JyveWyve) space-time splat files from the encoder (`../Encode/encode.py`) on the GPU, at any
 resolution, frame rate and speed. Because each frame is a slice through the blob
 volume at time t, slow motion and frame stepping between source frames are
 smooth rather than repeated frames.
@@ -228,7 +228,7 @@ Filters to export non-resource files** or the files won't be packed.
 
 ## Notes
 
-- GPU output matches the Python reference player (`jyvenc/play.py`) to within
+- GPU output matches the Python reference player (`../Encode/play.py`) to within
   2/255 per pixel.
 - Every blob is evaluated each frame, then culled by its time window. That's
   fine for clips with up to a few hundred thousand blobs. Long videos will want
