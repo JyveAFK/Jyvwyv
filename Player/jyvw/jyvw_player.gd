@@ -77,6 +77,9 @@ var _thread: Thread
 var _loading := ""                               ## progress text while a folder loads
 var _box_from := Vector2(-1, -1)                 ## Shift+drag box select, screen position
 var _box_to := Vector2(-1, -1)
+var _dicDrawn := {}                              ## what the picture on screen was drawn from
+var _intFramesToDraw := 0                        ## frames still to draw after the last change
+var _bolStatsOld := true                         ## drawn since the HUD's numbers were read
 var _message := ""
 var _message_time := 0.0
 
@@ -265,6 +268,7 @@ func _process(delta: float) -> void:
 	_render_size = _target_size()
 	if _lut_dirty and renderer:
 		_lut_dirty = false
+		_redraw()
 		RenderingServer.call_on_render_thread(renderer.set_lut.bind(
 			_lut.get("kind", 0), _lut.get("size", 0), _lut.get("rgba", PackedByteArray())))
 	if sharpen > 0.0:
@@ -275,8 +279,17 @@ func _process(delta: float) -> void:
 	var adj := {"on": adjustments_enabled, "brightness": brightness, "contrast": contrast,
 		"saturation": saturation, "greyscale": greyscale, "posterize": posterize_levels,
 		"dither": posterize_dither}
-	RenderingServer.call_on_render_thread(_rt_frame.bind(renderer, ts, _render_size, dbg,
-		_debug.visible, file.light_at(ts), zoom, view_origin(), adj))
+	# draw only when something changed (paused, the GPU has nothing to do); with the
+	# debug panel open every frame is drawn, for its timings and blob picking
+	var dicWanted := {"t": ts, "size": _render_size, "zoom": zoom, "origin": view_origin(), "adjust": adj}
+	if _debug.visible or dicWanted != _dicDrawn:
+		_dicDrawn = dicWanted
+		_redraw()
+	if _intFramesToDraw > 0:
+		_intFramesToDraw -= 1
+		_bolStatsOld = true
+		RenderingServer.call_on_render_thread(_rt_frame.bind(renderer, ts, _render_size, dbg,
+			_debug.visible, file.light_at(ts), zoom, view_origin(), adj))
 	if _pick_request.x >= 0:
 		RenderingServer.call_on_render_thread(_rt_pick.bind(renderer, _pick_request))
 		_pick_request = Vector2i(-1, -1)
@@ -286,12 +299,20 @@ func _process(delta: float) -> void:
 	_stats_timer -= delta
 	if _stats_timer <= 0.0:
 		_stats_timer = 0.5
-		RenderingServer.call_on_render_thread(_rt_stats.bind(renderer))
+		if _bolStatsOld:
+			_bolStatsOld = false
+			RenderingServer.call_on_render_thread(_rt_stats.bind(renderer))
 		if _picture.visible:
 			_picture.sync()
 	_update_hud()
 	if _debug.visible:
 		_debug.update_frame(file.slice_time(time), _render_size, _timings)
+
+
+## Draw the next few frames even if nothing seems to have changed (a few, so buffers
+## replaced by a new size or colour correction are also let go of).
+func _redraw() -> void:
+	_intFramesToDraw = 6
 
 
 func _rt_frame(r: JyvwRenderer, t: float, render_size: Vector2i, dbg: Dictionary, timed: bool,
@@ -426,10 +447,18 @@ func upload_blobs(ids: Array) -> void:
 	var words := []
 	for id in ids:
 		words.append_array(file.blob_words(id))
+	var dicSpan := {}              # an edit can change when a blob shows, and so its block
+	for id in ids:
+		var intBlock: int = id / JyvwFile.BLOCK
+		if not dicSpan.has(intBlock):
+			dicSpan[intBlock] = file.block_span(intBlock)
+	_redraw()
 	var r := renderer
 	RenderingServer.call_on_render_thread(func():
 		for w in words:
-			r.update_blob_bytes(w[1], w[0]))
+			r.update_blob_bytes(w[1], w[0])
+		for intBlock in dicSpan:
+			r.set_block_span(intBlock, dicSpan[intBlock]))
 
 
 ## Colour correction from a file: a gradient image, a LUT image, a .cube file or a
@@ -472,6 +501,7 @@ func _flash_message(m: String) -> void:
 func upload_weights() -> void:
 	if renderer == null or file == null:
 		return
+	_redraw()
 	var r := file.weight_column_range()
 	RenderingServer.call_on_render_thread(renderer.update_blob_bytes.bind(
 		file.gpu_bytes.slice(r.x, r.x + r.y), r.x))

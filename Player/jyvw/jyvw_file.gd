@@ -317,6 +317,26 @@ func slice_time(t: float) -> float:
 	return t
 
 
+## Blobs are stored in time order, so a block of neighbours covers a short stretch of
+## time and the renderer can skip the blocks that don't show (see block_span).
+const BLOCK := 4096
+
+
+func block_count() -> int:
+	return ceili(count / float(BLOCK))
+
+
+## When block intBlock can show: (earliest start, latest end) of its blobs.
+func block_span(intBlock: int) -> Vector2:
+	if loop:
+		return Vector2(-INF, INF)      # looping clips wrap in time: every blob is always checked
+	var intFirst := intBlock * BLOCK
+	var intLast := mini(intFirst + BLOCK, count)
+	var fltStartArray := Array(gpu_bytes.slice(intFirst * 4, intLast * 4).to_float32_array())
+	var fltEndArray := Array(gpu_bytes.slice((count + intFirst) * 4, (count + intLast) * 4).to_float32_array())
+	return Vector2(fltStartArray.min(), fltEndArray.max())
+
+
 ## Output height for a given render width, preserving the source aspect.
 func height_for_width(width: int) -> int:
 	return maxi(1, roundi(width * aspect))
