@@ -34,7 +34,7 @@ How-to docs: [Encode/README.md](Encode/README.md) (install, options, recipes),
 |---|---|
 | `io.py` | Frame loading (ffmpeg, 16-bit, crop detection, `Frames`) and the `.jyvw` reader/writer (`save`, `load_jyvw`), including flags for compact, loop, light track, greyscale and matte |
 | `model.py` | Blob store (`Primitives`), the weight curve, group tracks, and `slice_at` (blob state at time t) |
-| `render.py` | Differentiable PyTorch renderer for one time slice; `render_warp.py` is a faster NVIDIA Warp version it can switch to |
+| `render.py` | Differentiable PyTorch renderer for one time slice, or a batch of them (`render_frames`, used in training); `render_warp.py` is a faster NVIDIA Warp version it can switch to |
 | `prep.py` | Before fitting: noise estimate, denoise, stabilise, greyscale, held frames, flash and cut checks |
 | `light.py` | The light track: gain/offset grids for flashes, fitting and merging them |
 | `analyze.py` | Measurements behind `analyze.py` (animation, twos, faces via YuNet in `data/`, flashes) and the settings it suggests |

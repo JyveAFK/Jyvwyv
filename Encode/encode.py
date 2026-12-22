@@ -57,24 +57,36 @@ def _box_1d(x, dim, r):
 
 
 def box_mean(x, size=7):
-    """size x size box blur of an (H, W, C) image, edges averaged over the pixels
+    """size x size box blur of an (..., H, W, C) image, edges averaged over the pixels
     inside the image. Same as avg_pool2d(count_include_pad=False), but built from
     plain ops: avg_pool2d's gradient on CUDA is wrong for some memory layouts in
     some PyTorch builds, which wrecked GPU encodes."""
     r = size // 2
-    return _box_1d(_box_1d(x, 0, r), 1, r)
+    return _box_1d(_box_1d(x, x.dim() - 3, r), x.dim() - 2, r)
+
+
+def target_stats(fltTargetArray):
+    """The parts of ssim() that only depend on the source picture: local mean and variance."""
+    fltMeanArray = box_mean(fltTargetArray)
+    return fltMeanArray, box_mean(fltTargetArray * fltTargetArray) - fltMeanArray * fltMeanArray
+
+
+def ssim_frames(a, b, mb, vb):
+    """Simple SSIM (7x7 box window) of (B, H, W, 3) pictures against their targets
+    b, whose target_stats are mb and vb. Returns one value per frame. The three
+    blurs share one pass: fewer, larger GPU jobs."""
+    ma, maa, mab = box_mean(torch.cat([a, a * a, a * b], -1)).split(3, -1)
+    va = maa - ma * ma
+    cov = mab - ma * mb
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    s = ((2 * ma * mb + c1) * (2 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+    return s.mean((1, 2, 3))
 
 
 def ssim(a, b):
-    """Simple SSIM on (H, W, 3) images, 7x7 box window."""
-    pool = box_mean
-    ma, mb = pool(a), pool(b)
-    va = pool(a * a) - ma * ma
-    vb = pool(b * b) - mb * mb
-    cov = pool(a * b) - ma * mb
-    c1, c2 = 0.01 ** 2, 0.03 ** 2
-    s = ((2 * ma * mb + c1) * (2 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
-    return s.mean()
+    """ssim_frames for one (H, W, 3) picture."""
+    mb, vb = target_stats(b[None])
+    return ssim_frames(a[None], b[None], mb, vb)[0]
 
 
 def dark_weight(tgt, boost):
@@ -252,6 +264,12 @@ class Encoder:
         self.cam = None             # (n, 2) camera position at each frame, full-res fit pixels (--poses, --wisps)
         self.cam_vel = None         # (n, 2) camera velocity at each frame, units/second
         self.poses_on = False       # --poses in use
+        self._target_cache = {}     # (level, frame) -> loss_target(), newest last
+        self._target_bytes = 0
+        self._target_limit = 512 << 20
+        if str(device).startswith("cuda"):
+            fltTotalGb = args.vram_limit or torch.cuda.get_device_properties(device).total_memory / 2 ** 30
+            self._target_limit = int(min(2.0, 0.1 * fltTotalGb) * 2 ** 30)
 
     # -- targets --------------------------------------------------------------
     def slice(self, rows, bounds, t, parent=None):
@@ -290,6 +308,23 @@ class Encoder:
         if self.level and self.pyr:
             return torch.from_numpy(self.pyr[self.level][2][i].copy()).to(self.dev).float() / 255.0
         return self.fr.get(i, self.dev)
+
+    @torch.no_grad()
+    def loss_target(self, i):
+        """Everything the loss needs from source frame i, (H, W, 10): the picture,
+        its target_stats and its dark_weight. Kept on the device (up to
+        _target_limit bytes) since a window uses the same few frames all the time."""
+        key = (self.level, i)
+        fltStatArray = self._target_cache.pop(key, None)
+        if fltStatArray is None:
+            tgt = self.target(i)
+            mb, vb = target_stats(tgt)
+            fltStatArray = torch.cat([tgt, mb, vb, dark_weight(tgt, self.a.dark_boost)[..., None]], -1)
+            self._target_bytes += fltStatArray.numel() * 4
+        self._target_cache[key] = fltStatArray          # most recently used last
+        while self._target_bytes > self._target_limit and len(self._target_cache) > 1:
+            self._target_bytes -= self._target_cache.pop(next(iter(self._target_cache))).numel() * 4
+        return fltStatArray
 
     def target_full(self, i):
         return self.fr.get(i, self.dev)
@@ -390,23 +425,48 @@ class Encoder:
         self.last_train_slice = parts[0] if self.P.n else None   # for the colour anchor
         return R.render(sl, self.W, self.H, max_window=self.a.max_window)
 
+    def render_batch(self, batch):
+        """Draw the given frames in one go. Returns (pictures (B, H, W, 3), total
+        weight (B, H, W), the trainable blobs' slice, which picture each of its rows is in)."""
+        fltTimeArray = torch.tensor([self.frame_time(i) for i in batch], dtype=torch.float32, device=self.dev)
+        dicSliceArray, intFrameArrays = [], []
+        if self.P.n:
+            sl, f = M.slice_frames(self.P.raw, self.P.bounds, fltTimeArray, self.period, self.P.parent, self.P.groups)
+            dicSliceArray.append(sl)
+            intFrameArrays.append(f)
+        dicTrainSlice, intTrainFrameArray = (dicSliceArray[0], intFrameArrays[0]) if dicSliceArray else (None, None)
+        if self.frozen_view[0].shape[0]:
+            fz = self.frozen_view
+            sl, f = M.slice_frames(fz[0], fz[1], fltTimeArray, self.period, fz[2], self.P.groups.detach())
+            dicSliceArray.append(sl)
+            intFrameArrays.append(f)
+        img, total = R.render_frames(R.concat_slices(*dicSliceArray), torch.cat(intFrameArrays), len(batch),
+                                     self.W, self.H, max_window=self.a.max_window)
+        return img, total, dicTrainSlice, intTrainFrameArray
+
     def colour_anchor(self, tgt):
-        """Mean difference between each visible trainable blob's colour and the
-        source colour at its centre. Keeps blobs from drifting to extreme colours
-        that only work by cancelling each other out."""
+        """anchor_frames for the frame render_frame() drew last."""
         sl = self.last_train_slice
         if sl is None:
             return 0.0
-        alive = sl["weight"].detach() > 1e-3
-        if not bool(alive.any()):
-            return 0.0
+        return self.anchor_frames(sl, torch.zeros(sl["weight"].shape[0], dtype=torch.long, device=self.dev), tgt[None])
+
+    def anchor_frames(self, sl, intFrameArray, tgt):
+        """Mean difference between each visible trainable blob's colour and the
+        source colour at its centre, averaged over the frames of tgt (B, H, W, 3).
+        Keeps blobs from drifting to extreme colours that only work by cancelling
+        each other out."""
+        alive = (sl["weight"].detach() > 1e-3).nonzero().squeeze(1)
         m = sl["mean"][alive].detach() * self.W
         x = m[:, 0].long().clamp(0, self.W - 1)
         y = m[:, 1].long().clamp(0, self.H - 1)
-        diff = (sl["color"][alive] - tgt[y, x]).abs()
+        f = intFrameArray[alive]
+        diff = (sl["color"][alive] - tgt[f, y, x]).abs()
         # only differences beyond a margin count: blobs on sharp edges legitimately
         # differ from the colour at their centre, cancelling extremes differ a lot
-        return (diff - self.a.colour_margin).clamp_min(0).sum(1).mean()
+        over = (diff - self.a.colour_margin).clamp_min(0).sum(1)
+        intCountArray = torch.bincount(f, minlength=tgt.shape[0]).clamp_min(1)
+        return (over / intCountArray[f]).sum() / tgt.shape[0]
 
     # -- camera motion (--poses) --------------------------------------------
     @torch.no_grad()
@@ -1275,8 +1335,8 @@ class Encoder:
         r = self.P.raw
         r[:, M.LOG_S].clamp_(math.log(self.min_size), math.log(self.max_size))
         if not self.still:
-            moving = ~self.P.static
-            r[moving, M.LOG_ST] = r[moving, M.LOG_ST].clamp(math.log(self.a.min_life), math.log(self.a.max_life))
+            st = r[:, M.LOG_ST]
+            r[:, M.LOG_ST] = torch.where(self.P.static, st, st.clamp(math.log(self.a.min_life), math.log(self.a.max_life)))
             if self.period > 0:
                 r[:, M.T0].remainder_(self.period)
             else:
@@ -1295,28 +1355,35 @@ class Encoder:
         has_groups = self.P.groups.shape[0] > 0
         if has_groups:
             self.P.groups.requires_grad_(True)
-        loss = 0.0
-        mse_sum = 0.0
-        for i in batch:
-            img, total = self.render_frame(i)
-            tgt = self.target(i)
-            extra = self.motion_weight(i)
-            hw = self.hold_weight(i, scene)
-            if hw is not None:
-                extra = hw if extra is None else extra * hw
-            l1 = weighted_l1(img, tgt, a.dark_boost, extra)
-            l = (1 - a.ssim) * l1
-            if a.ssim > 0:
+        # the whole batch is drawn and scored in one go: at usual sizes a GPU spends
+        # its time starting jobs, not running them, so frame by frame is much slower
+        img, total, dicTrainSlice, intTrainFrameArray = self.render_batch(batch)
+        fltStatArray = torch.stack([self.loss_target(i) for i in batch])
+        tgt, mb, vb, w = fltStatArray.split([3, 3, 3, 1], -1)
+        w = w[..., 0]
+        fltMotionArrays = [self.motion_weight(i) for i in batch]
+        if any(m is not None for m in fltMotionArrays):
+            w = w * torch.stack([torch.ones_like(w[0]) if m is None else m for m in fltMotionArrays])
+        fltHoldArrays = [self.hold_weight(i, scene) for i in batch]
+        fltHoldArray = None
+        if any(h is not None for h in fltHoldArrays):
+            fltHoldArray = torch.stack([torch.ones_like(w[0]) if h is None else h for h in fltHoldArrays])
+            w = w * fltHoldArray
+        l1 = ((img - tgt).abs().mean(-1) * w).sum((1, 2)) / w.sum((1, 2))
+        loss = (1 - a.ssim) * l1.mean()
+        if a.ssim > 0:
+            fltStructureArray = 1 - ssim_frames(img, tgt, mb, vb)
+            if fltHoldArray is not None:
                 # held parts don't count: the structure term weighs by the share that isn't held
-                l = l + a.ssim * (1 - ssim(img, tgt)) * (float(hw.mean()) if hw is not None else 1.0)
-            if a.colour_anchor > 0:
-                l = l + a.colour_anchor * self.colour_anchor(tgt)
-            if a.min_coverage > 0:
-                # keep every pixel properly covered: thinly covered pixels let a
-                # single stray blob decide their colour, or fade to black
-                l = l + a.coverage_weight * (a.min_coverage - total).clamp_min(0).mean()
-            loss = loss + l / len(batch)
-            mse_sum += float(((img.detach() - tgt) ** 2).mean())
+                fltStructureArray = fltStructureArray * fltHoldArray.mean((1, 2))
+            loss = loss + a.ssim * fltStructureArray.mean()
+        if a.colour_anchor > 0 and dicTrainSlice is not None:
+            loss = loss + a.colour_anchor * self.anchor_frames(dicTrainSlice, intTrainFrameArray, tgt)
+        if a.min_coverage > 0:
+            # keep every pixel properly covered: thinly covered pixels let a
+            # single stray blob decide their colour, or fade to black
+            loss = loss + a.coverage_weight * (a.min_coverage - total).clamp_min(0).mean()
+        mse = ((img.detach() - tgt) ** 2).mean()
         if not self.still and a.smooth > 0 and self.P.n:
             r = self.P.raw
             reg = (r[:, M.ACC] ** 2).sum(1).mean() + 0.1 * (r[:, M.ANG] ** 2).mean() \
@@ -1336,9 +1403,8 @@ class Encoder:
                 ref = self.camera_vel_at(r[:, M.T0])
                 own = own - torch.where((self.P.parent < 0)[:, None], ref, torch.zeros_like(ref))
             travel = own.norm(dim=1) * T + 0.5 * r[:, M.ACC].norm(dim=1) * T * T
-            moving = ~self.P.static
-            if moving.any():
-                loss = loss + a.travel * (travel[moving] ** 2).mean()
+            moving = (~self.P.static).float()
+            loss = loss + a.travel * (travel ** 2 * moving).sum() / moving.sum().clamp_min(1)
         if has_groups and a.group_residual > 0:
             # members should leave the motion to their track: keep their own motion small
             member = self.P.parent >= 0
@@ -1361,7 +1427,7 @@ class Encoder:
             if ggrad is not None:
                 self.P.group_adam_step(ggrad, lr)
         self.clamp(scene)
-        return float(loss.detach()), mse_sum / len(batch)
+        return tuple(torch.stack([loss.detach(), mse]).tolist())      # one read-back, not one per value
 
     def fit_segment(self, si, nseg, scene, frame_ids, train_ids, iters, t_start, replay_ids=()):
         a = self.a

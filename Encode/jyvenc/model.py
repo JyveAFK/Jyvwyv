@@ -127,6 +127,11 @@ class Primitives:
         self.gv = torch.zeros(0, GD, device=device)
         self.gstep = torch.zeros(0, device=device)
         self.glocked = torch.zeros(0, dtype=torch.bool, device=device)   # used by finished blobs: never changes again
+        # constants on the device, so a step doesn't upload them again
+        self._lr_scale = LR_SCALE.to(device)
+        self._g_lr_scale = G_LR_SCALE.to(device)
+        self._static_cols = torch.ones(D, device=device)
+        self._static_cols[torch.tensor(STATIC_FROZEN_COLS, device=device)] = 0.0
 
     _ROW_FIELDS = ("raw", "bounds", "static", "parent", "m", "v", "step", "grad_accum", "grad_count")
 
@@ -177,9 +182,7 @@ class Primitives:
 
     # -- optimiser -----------------------------------------------------------
     def adam_step(self, grad, lr, col_mask, betas=(0.9, 0.99), eps=1e-8):
-        mask = col_mask.expand_as(grad).clone()
-        if self.static.any():
-            mask[self.static.nonzero().squeeze(1)[:, None], torch.tensor(STATIC_FROZEN_COLS, device=self.device)] = 0
+        mask = torch.where(self.static[:, None], col_mask * self._static_cols, col_mask)
         g = grad * mask
         b1, b2 = betas
         self.step += 1
@@ -188,7 +191,7 @@ class Primitives:
         bc1 = (1 - b1 ** self.step).unsqueeze(1)
         bc2 = (1 - b2 ** self.step).unsqueeze(1)
         upd = (self.m / bc1) / ((self.v / bc2).sqrt() + eps)
-        self.raw -= lr * LR_SCALE.to(self.device) * upd * mask
+        self.raw -= lr * self._lr_scale * upd * mask
         # positional gradient magnitude, used to decide where to split
         self.grad_accum += grad[:, MU].norm(dim=1)
         self.grad_count += (grad[:, MU].abs().sum(1) > 0).float()
@@ -203,7 +206,7 @@ class Primitives:
         self.gv.mul_(b2).addcmul_(grad, grad, value=1 - b2)
         st = self.gstep.clamp_min(1)
         upd = (self.gm / (1 - b1 ** st)[:, None]) / ((self.gv / (1 - b2 ** st)[:, None]).sqrt() + eps)
-        self.groups -= lr * G_LR_SCALE.to(self.device) * upd * active[:, None]
+        self.groups -= lr * self._g_lr_scale * upd * active[:, None]
 
 
 GROW_LIMIT = math.log(4.0)   # a blob can grow/shrink at most 4x away from its t0 size
@@ -243,6 +246,8 @@ def slice_at(rows, bounds, t, period=0.0, parent=None, groups=None):
 
     parent/groups: blobs with parent >= 0 follow that group track (their stored
     centre, motion and angle are relative to it).
+
+    t is one time for every blob, or a tensor with a time per row (slice_frames).
     """
     dt = t - rows[:, T0]
     st = rows[:, LOG_ST].exp()
@@ -266,15 +271,39 @@ def slice_at(rows, bounds, t, period=0.0, parent=None, groups=None):
     if parent is not None and groups is not None and groups.shape[0] > 0:
         has = parent >= 0
         if bool(has.any()):
-            gpos, gang, _ = group_state(groups, t, period)
             pi = parent.clamp_min(0)
-            a = gang[pi]
+            if torch.is_tensor(t) and t.dim() > 0:      # a time per row: each row's own copy of its track
+                gpos, a, _ = group_state(groups[pi], t, period)
+                gpos = gpos.T
+            else:
+                gpos, gang, _ = group_state(groups, t, period)
+                gpos, a = gpos[pi].T, gang[pi]
             c, s = torch.cos(a), torch.sin(a)
-            world = torch.stack([gpos[pi, 0] + c * mean[:, 0] - s * mean[:, 1],
-                                 gpos[pi, 1] + s * mean[:, 0] + c * mean[:, 1]], 1)
+            world = torch.stack([gpos[0] + c * mean[:, 0] - s * mean[:, 1],
+                                 gpos[1] + s * mean[:, 0] + c * mean[:, 1]], 1)
             mean = torch.where(has[:, None], world, mean)
             theta = theta + torch.where(has, a, torch.zeros_like(a))
     return dict(mean=mean, scale=scale, theta=theta, color=color, weight=weight)
+
+
+def slice_frames(rows, bounds, fltTimeArray, period=0.0, parent=None, groups=None):
+    """slice_at() for several times at once, with only the blobs that show at each.
+
+    fltTimeArray: (B,) tensor of times. Returns slice_at's dict (one row per blob
+    and time it shows at) and which of the B times each row belongs to.
+    """
+    with torch.no_grad():
+        fltDtArray = fltTimeArray[:, None] - rows[None, :, T0]
+        if period > 0:
+            fltDtArray = wrap_dt(fltDtArray, period)
+        fltPeakArray = weight_of(rows[:, OP]) * torch.exp(-0.5 * (fltDtArray / rows[None, :, LOG_ST].exp()) ** 2)
+        bolShownArray = fltPeakArray > 1e-4             # the renderer's own limit (fade-in only lowers it)
+        if period <= 0:
+            bolShownArray &= (fltTimeArray[:, None] >= bounds[None, :, 0]) & (fltTimeArray[:, None] <= bounds[None, :, 1])
+        intFrameArray, intRowArray = bolShownArray.nonzero(as_tuple=True)
+    dicSlice = slice_at(rows[intRowArray], bounds[intRowArray], fltTimeArray[intFrameArray], period=period,
+                        parent=parent[intRowArray] if parent is not None else None, groups=groups)
+    return dicSlice, intFrameArray
 
 
 def make_rows(xy, t0, life, size, rgb, device, weight=0.5):
