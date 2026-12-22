@@ -230,8 +230,14 @@ Filters to export non-resource files** or the files won't be packed.
 
 - GPU output matches the Python reference player (`../Encode/play.py`) to within
   2/255 per pixel.
-- Every blob is evaluated each frame, then culled by its time window. That's
-  fine for clips with up to a few hundred thousand blobs. Long videos will want
-  per-second blob ranges so only nearby blobs are uploaded.
+- Long films: blobs are stored in time order, and only the blocks of 4,096 blobs
+  that can show at the current moment are checked each frame. Drawing costs the
+  same for a film as for a short clip, and there is no limit from the graphics
+  card on the number of blobs (before, some cards showed black above about 4.2
+  million). The whole file is still loaded at once, about 65 bytes of video memory
+  per blob.
+- While paused, the picture is only drawn again when something changes (time,
+  size, zoom, adjustments, edits). With the debug panel open it's drawn every
+  frame, for the timings and blob picking.
 
 Created with AI (Claude)

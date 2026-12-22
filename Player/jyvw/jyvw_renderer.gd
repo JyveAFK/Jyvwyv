@@ -1,7 +1,9 @@
 class_name JyvwRenderer
 extends RefCounted
 ## GPU renderer for .jyvw files. Two compute passes per frame:
-##   1. slice + bin: evaluate every blob at time t, add it to the 16x16 tiles it touches
+##   1. slice + bin: evaluate the blobs at time t, add each to the 16x16 tiles it touches
+##      (only blocks of blobs whose time span includes t, so long films cost no more
+##      per frame than short clips)
 ##   2. raster: each tile sums its blobs into the output texture
 ##
 ## Works on the main RenderingDevice (call from the render thread; the output can be
@@ -9,6 +11,8 @@ extends RefCounted
 
 const TILE := 16
 const SLICE_GROUP := 64
+const SPAN_MARGIN := 0.01      ## seconds added around a block's span: the GPU's times are rounded
+const MAX_GROUPS := 32768      ## workgroups per dispatch; many GPUs allow at most 65535
 
 var rd: RenderingDevice
 var is_local := false
@@ -49,6 +53,8 @@ var _pipe_slice := RID()
 var _pipe_raster := RID()
 var _blobs := RID()
 var _sliced := RID()
+var _intSlicedCap := 0         ## blobs that fit in _sliced
+var _vc2BlockSpanArray := PackedVector2Array()   ## when each block of blobs shows (start, end)
 var _stats := RID()
 var _counts := RID()
 var _lists := RID()
@@ -94,7 +100,10 @@ func setup(file: JyvwFile) -> String:
 	if gbytes.size() < 16:
 		gbytes.resize(16)        # storage buffers can't be empty
 	_groups = rd.storage_buffer_create(gbytes.size(), gbytes)
-	_sliced = rd.storage_buffer_create(maxi(count, 1) * 64)
+	_vc2BlockSpanArray.resize(file.block_count())
+	for intBlock in _vc2BlockSpanArray.size():
+		_vc2BlockSpanArray[intBlock] = file.block_span(intBlock)
+	_fit_sliced()
 	_light_gw = maxi(file.light_gw, 1)
 	_light_gh = maxi(file.light_gh, 1)
 	_light = rd.storage_buffer_create(maxi(_light_gw * _light_gh * 24, 16))
@@ -108,8 +117,73 @@ func setup(file: JyvwFile) -> String:
 	_sampler = rd.sampler_create(ss)
 	_lut1d = _make_lut_texture(false, 1, 1, PackedByteArray([255, 255, 255, 255]))
 	_lut3d = _make_lut_texture(true, 1, 1, PackedByteArray([255, 255, 255, 255]))
+	print("[jyvw] at most %d of %d blocks of blobs show at once (%.1f MB of working memory)" %
+		[_max_blocks_at_once(), _vc2BlockSpanArray.size(), _intSlicedCap * 64 / 1048576.0])
 	print("[jyvw] renderer ready in %d ms" % (Time.get_ticks_msec() - t0))
 	return ""
+
+
+## The most blocks that show at the same moment.
+func _max_blocks_at_once() -> int:
+	var fltStartArray := PackedFloat32Array()
+	var fltEndArray := PackedFloat32Array()
+	for vc2Span in _vc2BlockSpanArray:
+		if vc2Span.y >= vc2Span.x:
+			fltStartArray.append(vc2Span.x - SPAN_MARGIN)
+			fltEndArray.append(vc2Span.y + SPAN_MARGIN)
+	fltStartArray.sort()
+	fltEndArray.sort()
+	var intMost := 0
+	var intEnded := 0
+	for intStarted in fltStartArray.size():
+		while fltEndArray[intEnded] < fltStartArray[intStarted] - SPAN_MARGIN:
+			intEnded += 1
+		intMost = maxi(intMost, intStarted + 1 - intEnded)
+	return intMost
+
+
+## Make _sliced big enough for every blob that can show at once. Returns true if it
+## was replaced (the uniform sets then have to be made again).
+func _fit_sliced() -> bool:
+	var intNeeded := maxi(mini(_max_blocks_at_once() * JyvwFile.BLOCK, count), 1)
+	if _sliced.is_valid() and intNeeded <= _intSlicedCap:
+		return false
+	_retire(_sliced)
+	_intSlicedCap = intNeeded
+	_sliced = rd.storage_buffer_create(_intSlicedCap * 64)
+	return true
+
+
+## A block's blobs were edited: when it shows now. Call on the render thread.
+func set_block_span(intBlock: int, vc2Span: Vector2) -> void:
+	if intBlock >= _vc2BlockSpanArray.size() or _vc2BlockSpanArray[intBlock] == vc2Span:
+		return
+	_vc2BlockSpanArray[intBlock] = vc2Span
+	if _fit_sliced() and out_tex.is_valid():
+		_make_slice_set()
+		_make_raster_set()
+
+
+func _shows_at(intBlock: int, t: float) -> bool:
+	return t >= _vc2BlockSpanArray[intBlock].x - SPAN_MARGIN and t <= _vc2BlockSpanArray[intBlock].y + SPAN_MARGIN
+
+
+## Runs of neighbouring blocks that can show at time t: (first blob, blob count) each.
+func _runs_at(t: float) -> Array[Vector2i]:
+	var vc2RunArray: Array[Vector2i] = []
+	var intMaxBlocks := MAX_GROUPS * SLICE_GROUP / JyvwFile.BLOCK
+	var intBlocks := _vc2BlockSpanArray.size()
+	var intBlock := 0
+	while intBlock < intBlocks:
+		if not _shows_at(intBlock, t):
+			intBlock += 1
+			continue
+		var intFrom := intBlock
+		while intBlock < intBlocks and intBlock - intFrom < intMaxBlocks and _shows_at(intBlock, t):
+			intBlock += 1
+		var intFirst := intFrom * JyvwFile.BLOCK
+		vc2RunArray.append(Vector2i(intFirst, mini(intBlock * JyvwFile.BLOCK, count) - intFirst))
+	return vc2RunArray
 
 
 func _load_shader(path: String) -> RID:
@@ -150,12 +224,16 @@ func resize(w: int, h: int) -> void:
 	_lists = rd.storage_buffer_create(n_tiles * tile_cap * 4)
 	_pick = rd.storage_buffer_create(w * h * 4)
 
-	_set_slice = rd.uniform_set_create([
-		_buf_uniform(0, _blobs), _buf_uniform(1, _sliced), _buf_uniform(2, _counts),
-		_buf_uniform(3, _lists), _buf_uniform(4, _stats), _buf_uniform(5, _groups)], _shader_slice, 0)
+	_make_slice_set()
 	_make_raster_set()
 	print("[jyvw] render target %dx%d (%dx%d tiles, %.1f MB tile lists)" %
 		[w, h, tiles_x, tiles_y, n_tiles * tile_cap * 4 / 1048576.0])
+
+
+func _make_slice_set() -> void:
+	_set_slice = rd.uniform_set_create([
+		_buf_uniform(0, _blobs), _buf_uniform(1, _sliced), _buf_uniform(2, _counts),
+		_buf_uniform(3, _lists), _buf_uniform(4, _stats), _buf_uniform(5, _groups)], _shader_slice, 0)
 
 
 func _make_raster_set() -> void:
@@ -229,7 +307,7 @@ func render(t: float) -> void:
 	if not out_tex.is_valid():
 		return
 	rd.buffer_clear(_counts, 0, tiles_x * tiles_y * 4)
-	rd.buffer_clear(_stats, 0, 16)
+	rd.buffer_update(_stats, 0, 16, PackedInt32Array([0, 0, 0, _intSlicedCap]).to_byte_array())
 
 	var pc1 := PackedByteArray()
 	pc1.resize(64)
@@ -287,8 +365,10 @@ func render(t: float) -> void:
 	var cl := rd.compute_list_begin()
 	rd.compute_list_bind_compute_pipeline(cl, _pipe_slice)
 	rd.compute_list_bind_uniform_set(cl, _set_slice, 0)
-	rd.compute_list_set_push_constant(cl, pc1, pc1.size())
-	rd.compute_list_dispatch(cl, ceili(count / float(SLICE_GROUP)), 1, 1)
+	for vc2Run in _runs_at(t):
+		pc1.encode_u32(60, vc2Run.x)
+		rd.compute_list_set_push_constant(cl, pc1, pc1.size())
+		rd.compute_list_dispatch(cl, ceili(vc2Run.y / float(SLICE_GROUP)), 1, 1)
 	rd.compute_list_end()
 	if timed:
 		rd.capture_timestamp("jyvw_slice")

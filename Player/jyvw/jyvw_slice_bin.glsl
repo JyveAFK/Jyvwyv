@@ -2,23 +2,25 @@
 #version 450
 
 // Pass 1: slice every blob at time t and bin it into the screen tiles it covers.
-// One thread per blob. Mirrors Encode/jyvenc/model.py slice_at() exactly.
+// One thread per blob, for the blocks of blobs that can show at t (jyvw_renderer.gd
+// picks them, one dispatch per run of blocks). Mirrors Encode/jyvenc/model.py slice_at() exactly.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Blob columns as raw 32-bit words (one column per value; layout in jyvw_file.gd):
 // 6 f32 columns, 18 data columns (f16 pairs when compact, else f32), 1 i32 parent column.
 layout(set = 0, binding = 0, std430) restrict readonly buffer Blobs { uint d[]; } blobs;
-// 4 vec4 per blob: (mean.x, mean.y, conic.a, conic.b), (conic.c, weight, life, id bits),
+// 4 vec4 per blob that shows, packed together in the order they were found:
+//                  (mean.x, mean.y, conic.a, conic.b), (conic.c, weight, life, id bits),
 //                  (rgb, parent group), (velocity px/s, -, -)   [life = (t - t0) / temporal sigma]
 layout(set = 0, binding = 1, std430) restrict writeonly buffer Sliced { vec4 s[]; } sliced;
 layout(set = 0, binding = 2, std430) restrict buffer Counts { uint c[]; } counts;
 layout(set = 0, binding = 3, std430) restrict writeonly buffer Lists { uint l[]; } lists;
 layout(set = 0, binding = 4, std430) restrict buffer Stats {
-	uint live;       // blobs visible this frame
+	uint live;       // blobs visible this frame (also hands out the slots in `sliced`)
 	uint max_tile;   // most blobs requested by a single tile
 	uint overflow;   // tile entries dropped because a tile list was full
-	uint pad;
+	uint sliced_cap; // slots in `sliced` (written by the renderer)
 } stats;
 
 layout(push_constant, std430) uniform Params {
@@ -37,7 +39,7 @@ layout(push_constant, std430) uniform Params {
 	uint group_count; // number of group tracks
 	float origin_x;   // zoom: top-left of the view in normalised units (0, 0 = whole frame)
 	float origin_y;
-	uint pad2;
+	uint first;       // index of the first blob of this dispatch
 } pc;
 
 // Group tracks: 9 columns of group_count floats (t0, pos.xy, vel.xy, acc.xy, rot, spin)
@@ -80,7 +82,7 @@ float G(uint gi, uint k) {
 }
 
 void main() {
-	uint i = gl_GlobalInvocationID.x;
+	uint i = pc.first + gl_GlobalInvocationID.x;
 	if (i >= pc.count) return;
 	uint o = i;   // B() takes the blob index
 
@@ -151,18 +153,22 @@ void main() {
 	int ty1 = clamp(int(floor(hi.y / float(TILE))), 0, int(pc.tiles_y) - 1);
 
 	vec2 vel = vel_n * pc.scale_px;
-	sliced.s[i * 4u + 0u] = vec4(m, ca, cb);
-	sliced.s[i * 4u + 1u] = vec4(cd, w, dt / st, uintBitsToFloat(i));
-	sliced.s[i * 4u + 2u] = vec4(col, float(parent));
-	sliced.s[i * 4u + 3u] = vec4(vel, 0.0, 0.0);
-	atomicAdd(stats.live, 1u);
+	uint slot = atomicAdd(stats.live, 1u);
+	if (slot >= stats.sliced_cap) {   // can't happen: the buffer fits every block that shows at once
+		atomicAdd(stats.overflow, 1u);
+		return;
+	}
+	sliced.s[slot * 4u + 0u] = vec4(m, ca, cb);
+	sliced.s[slot * 4u + 1u] = vec4(cd, w, dt / st, uintBitsToFloat(i));
+	sliced.s[slot * 4u + 2u] = vec4(col, float(parent));
+	sliced.s[slot * 4u + 3u] = vec4(vel, 0.0, 0.0);
 
 	for (int ty = ty0; ty <= ty1; ty++) {
 		for (int tx = tx0; tx <= tx1; tx++) {
 			uint tile = uint(ty) * pc.tiles_x + uint(tx);
 			uint k = atomicAdd(counts.c[tile], 1u);
 			if (k < pc.cap) {
-				lists.l[tile * pc.cap + k] = i;
+				lists.l[tile * pc.cap + k] = slot;
 			} else {
 				atomicAdd(stats.overflow, 1u);
 			}
