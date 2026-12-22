@@ -746,7 +746,7 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
 | Fewer, larger blobs | raise `--merge-frac` / `--merge-dist` / `--merge-color`, raise `--min-contrib` |
 | Smoother motion | raise `--smooth` (penalises acceleration, twist, growth, colour drift) |
 | Blob lifetime | `--life` (new blobs), `--min-life`, `--max-life`, `--split-life` |
-| Quality vs time | `--iters` per window, `--batch` frames per iteration |
+| Quality vs time | `--iters` per window, `--batch` frames per iteration. The frames of a batch are drawn together, so on a GPU a bigger batch costs much less than its size suggests: compare `it/s` at `--batch 4` and `8` |
 | Motion seeding | `--flow-radius` (block-match search for new blobs' velocity) |
 | Looping clips | `--loop` |
 | Long videos | folder output (a scene file at a time), `--resume`, `--only`, `--scenes`; `--segment` (window length), `--replay`, `--fade`, `--overlap` |
@@ -972,6 +972,13 @@ new.jyvw` only converts the format.
 ## 10. Ideas for later
 
 Suggestions discussed but not built yet, kept here as a reminder.
+
+- **Staggered loading for whole films.** The Godot player loads the entire file up
+  front (roughly 9 s and 2 GB of video memory for two hours, estimated from a
+  13-minute encode). Keeping only the scenes around the current moment in memory
+  would suit smaller graphics cards. A single `.jyvw` is compressed as one block,
+  so this would play `stream.py` folders part by part, as the web player does; the
+  file format wouldn't change.
 
 - **Heavier small blobs (layering).** A pixel is the weighted average of the
   blobs over it, so a small detail inside a big blob only shows if its weight

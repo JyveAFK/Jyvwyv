@@ -28,13 +28,13 @@ if AVAILABLE:
     def _forward(mean: wp.array(dtype=wp.vec2), conic: wp.array(dtype=wp.vec3),
                  color: wp.array(dtype=wp.vec3), weight: wp.array(dtype=wp.float32),
                  offsets: wp.array(dtype=wp.int32), lists: wp.array(dtype=wp.int32),
-                 width: int, tiles_x: int, out: wp.array(dtype=wp.vec4)):
+                 width: int, tiles_x: int, frame_rows: int, out: wp.array(dtype=wp.vec4)):
         p = wp.tid()
         x = p % width
         y = p // width
         tile = (y // 16) * tiles_x + x // 16
         px = float(x) + 0.5
-        py = float(y) + 0.5
+        py = float(y % frame_rows) + 0.5          # frames of a batch are stacked in y
         acc = wp.vec4(0.0, 0.0, 0.0, 0.0)
         for k in range(offsets[tile], offsets[tile + 1]):
             j = lists[k]
@@ -53,7 +53,7 @@ if AVAILABLE:
     def _backward(mean: wp.array(dtype=wp.vec2), conic: wp.array(dtype=wp.vec3),
                   color: wp.array(dtype=wp.vec3), weight: wp.array(dtype=wp.float32),
                   offsets: wp.array(dtype=wp.int32), lists: wp.array(dtype=wp.int32),
-                  width: int, tiles_x: int, grad_out: wp.array(dtype=wp.vec4),
+                  width: int, tiles_x: int, frame_rows: int, grad_out: wp.array(dtype=wp.vec4),
                   g_mean: wp.array(dtype=wp.vec2), g_conic: wp.array(dtype=wp.vec3),
                   g_color: wp.array(dtype=wp.vec3), g_weight: wp.array(dtype=wp.float32)):
         p = wp.tid()
@@ -64,7 +64,7 @@ if AVAILABLE:
         y = p // width
         tile = (y // 16) * tiles_x + x // 16
         px = float(x) + 0.5
-        py = float(y) + 0.5
+        py = float(y % frame_rows) + 0.5          # frames of a batch are stacked in y
         grgb = wp.vec3(go[0], go[1], go[2])
         for k in range(offsets[tile], offsets[tile + 1]):
             j = lists[k]
@@ -99,9 +99,11 @@ def _launch_args(t):
     return dict(device=wp.device_from_torch(t.device))
 
 
-def _bin(mean, scale, theta, width, height):
+def _bin(mean, scale, theta, width, height, intFrameArray=None, intFrames=1):
     """Assign blobs to the 16x16 tiles their 3-sigma ellipse touches.
 
+    With intFrameArray (each blob's frame), the frames are stacked one under the
+    other, each starting on a new row of tiles, so no blob reaches another frame.
     Returns (offsets[tiles+1], lists[pairs]) as int32 tensors, tiles_x.
     """
     dev = mean.device
@@ -122,7 +124,7 @@ def _bin(mean, scale, theta, width, height):
     nx = tx1 - tx0 + 1
     n = nx * (ty1 - ty0 + 1)
     total = int(n.sum())
-    n_tiles = tiles_x * tiles_y
+    n_tiles = tiles_x * tiles_y * intFrames
     if total == 0:
         return torch.zeros(n_tiles + 1, dtype=torch.int32, device=dev), \
             torch.zeros(1, dtype=torch.int32, device=dev), tiles_x
@@ -131,6 +133,8 @@ def _bin(mean, scale, theta, width, height):
     k = torch.arange(total, device=dev) - torch.repeat_interleave(start, n)
     tx = tx0[owner] + k % nx[owner]
     ty = ty0[owner] + torch.div(k, nx[owner], rounding_mode="floor")
+    if intFrameArray is not None:
+        ty = ty + intFrameArray[idx][owner] * tiles_y
     tile = ty * tiles_x + tx
     order = torch.argsort(tile)
     lists = idx[owner[order]].to(torch.int32)
@@ -142,7 +146,7 @@ def _bin(mean, scale, theta, width, height):
 
 class _Splat(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, mean, conic3, color, weight, offsets, lists, width, height, tiles_x):
+    def forward(ctx, mean, conic3, color, weight, offsets, lists, width, height, tiles_x, frame_rows):
         # detached copies for Warp: it computes no gradients itself (backward() below
         # does), and handing it graph tensors only triggers a PyTorch .grad warning
         mean = mean.detach().contiguous().float()
@@ -153,16 +157,16 @@ class _Splat(torch.autograd.Function):
         wp.launch(_forward, dim=height * width, **_launch_args(mean), inputs=[
             wp.from_torch(mean, dtype=wp.vec2), wp.from_torch(conic3, dtype=wp.vec3),
             wp.from_torch(color, dtype=wp.vec3), wp.from_torch(weight),
-            wp.from_torch(offsets), wp.from_torch(lists), width, tiles_x,
+            wp.from_torch(offsets), wp.from_torch(lists), width, tiles_x, frame_rows,
             wp.from_torch(out, dtype=wp.vec4)])
         ctx.save_for_backward(mean, conic3, color, weight, offsets, lists)
-        ctx.dims = (width, height, tiles_x)
+        ctx.dims = (width, height, tiles_x, frame_rows)
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         mean, conic3, color, weight, offsets, lists = ctx.saved_tensors
-        width, height, tiles_x = ctx.dims
+        width, height, tiles_x, frame_rows = ctx.dims
         g_mean = torch.zeros_like(mean)
         g_conic = torch.zeros_like(conic3)
         g_color = torch.zeros_like(color)
@@ -170,29 +174,41 @@ class _Splat(torch.autograd.Function):
         wp.launch(_backward, dim=height * width, **_launch_args(mean), inputs=[
             wp.from_torch(mean, dtype=wp.vec2), wp.from_torch(conic3, dtype=wp.vec3),
             wp.from_torch(color, dtype=wp.vec3), wp.from_torch(weight),
-            wp.from_torch(offsets), wp.from_torch(lists), width, tiles_x,
+            wp.from_torch(offsets), wp.from_torch(lists), width, tiles_x, frame_rows,
             wp.from_torch(grad_out.detach().contiguous().float(), dtype=wp.vec4),
             wp.from_torch(g_mean, dtype=wp.vec2), wp.from_torch(g_conic, dtype=wp.vec3),
             wp.from_torch(g_color, dtype=wp.vec3), wp.from_torch(g_weight)])
-        return g_mean, g_conic, g_color, g_weight, None, None, None, None, None
+        return g_mean, g_conic, g_color, g_weight, None, None, None, None, None, None
 
 
 def render(sl, width, height, eps=1e-6):
     """Drop-in replacement for render.render(): returns (rgb (H,W,3), total weight (H,W))."""
+    rgb, total = render_frames(sl, None, 1, width, height, eps)
+    return rgb[0], total[0]
+
+
+def render_frames(sl, intFrameArray, intFrames, width, height, eps=1e-6):
+    """Draw several frames in one go: intFrameArray says which frame each row of sl
+    belongs to (None = one frame). Returns (rgb (B,H,W,3), total weight (B,H,W)).
+
+    One binning, one forward and one backward launch for the whole batch: on a GPU
+    starting the work costs far more than the work itself at usual sizes."""
     from .render import conic
     dev = sl["mean"].device
     alive = (sl["weight"] > 1e-4).nonzero().squeeze(1)
     if alive.numel() == 0:
-        z = torch.zeros(height, width, device=dev)
-        return torch.zeros(height, width, 3, device=dev), z
+        return torch.zeros(intFrames, height, width, 3, device=dev), torch.zeros(intFrames, height, width, device=dev)
     mean = sl["mean"][alive] * width
     scale = sl["scale"][alive] * width
     theta = sl["theta"][alive]
     a, b, d = conic(scale, theta)
     with torch.no_grad():
-        offsets, lists, tiles_x = _bin(mean.detach(), scale.detach(), theta.detach(), width, height)
+        offsets, lists, tiles_x = _bin(mean.detach(), scale.detach(), theta.detach(), width, height,
+                                       intFrameArray[alive] if intFrameArray is not None else None, intFrames)
+    intRows = height if intFrames == 1 else (height + TILE - 1) // TILE * TILE    # rows per frame, whole tiles
     acc = _Splat.apply(mean, torch.stack([a, b, d], 1), sl["color"][alive], sl["weight"][alive],
-                       offsets, lists, width, height, tiles_x)
-    rgb = acc[:, :3] / (acc[:, 3:4] + eps)
-    rgb = rgb * (acc[:, 3:4] * 1e4).clamp(0, 1)
-    return rgb.reshape(height, width, 3), acc[:, 3].reshape(height, width)
+                       offsets, lists, width, intRows * intFrames, tiles_x, intRows)
+    acc = acc.reshape(intFrames, intRows, width, 4)[:, :height]
+    rgb = acc[..., :3] / (acc[..., 3:4] + eps)
+    rgb = rgb * (acc[..., 3:4] * 1e4).clamp(0, 1)
+    return rgb, acc[..., 3]

@@ -17,8 +17,9 @@ _BACKEND = "torch"
 
 
 def self_test(device="cpu", n=400, width=96, height=64):
-    """Render a random scene with both renderers on `device` and compare the image
-    and the gradients. Returns (max image difference, relative gradient difference)."""
+    """Render a random scene at two times with both renderers on `device` (the fast
+    one draws them as one batch, as training does) and compare the images and the
+    gradients. Returns (max image difference, relative gradient difference)."""
     import torch as _t
     from . import model as M
     from . import render_warp
@@ -26,14 +27,24 @@ def self_test(device="cpu", n=400, width=96, height=64):
     rows = M.make_rows(_t.rand(n, 2, generator=g) * _t.tensor([1.0, height / width]), 0.0, 1.0,
                        _t.rand(n, generator=g) * 0.05 + 0.005, _t.rand(n, 3, generator=g), "cpu")
     rows[:, M.LOG_S] += _t.randn(n, 2, generator=g) * 0.3
+    rows[:, M.VEL] = (_t.rand(n, 2, generator=g) - 0.5) * 0.2
     rows = rows.to(device)
     bounds = _t.tensor([[-1e9, 1e9, 0.0]], device=device).expand(n, 3)
-    target = _t.rand(height, width, 3, generator=g).to(device)
+    target = _t.rand(2, height, width, 3, generator=g).to(device)
+    fltTimeArray = _t.tensor([0.0, 0.5], device=device)
+
+    def draw_reference(r):
+        objFrameArray = [_torch_render(M.slice_at(r, bounds, float(t)), width, height, 1024) for t in fltTimeArray]
+        return _t.stack([f[0] for f in objFrameArray]), _t.stack([f[1] for f in objFrameArray])
+
+    def draw_batch(r):
+        sl, intFrameArray = M.slice_frames(r, bounds, fltTimeArray)
+        return render_warp.render_frames(sl, intFrameArray, 2, width, height)
+
     out = []
-    for fn in (lambda sl: _torch_render(sl, width, height, 1024),
-               lambda sl: render_warp.render(sl, width, height)):
+    for fn in (draw_reference, draw_batch):
         r = rows.clone().requires_grad_(True)
-        img, tot = fn(M.slice_at(r, bounds, 0.0))
+        img, tot = fn(r)
         (((img - target) ** 2).mean() + 0.1 * tot.mean()).backward()
         out.append((img.detach(), r.grad.detach()))
     (i1, g1), (i2, g2) = out
@@ -149,6 +160,23 @@ def render(sl, width, height, max_window=256, eps=1e-6, chunk_pixels=4_000_000):
         from . import render_warp
         return render_warp.render(sl, width, height, eps)
     return _torch_render(sl, width, height, max_window, eps, chunk_pixels)
+
+
+def render_frames(sl, intFrameArray, intFrames, width, height, max_window=256, eps=1e-6, chunk_pixels=4_000_000):
+    """Render several frames at once (rows from model.slice_frames).
+
+    intFrameArray: which frame each row of sl belongs to.
+    Returns (rgb (B, H, W, 3), total weight (B, H, W)).
+    """
+    if _BACKEND == "warp":
+        from . import render_warp
+        return render_warp.render_frames(sl, intFrameArray, intFrames, width, height, eps)
+    objFrameArray = []
+    for intFrame in range(intFrames):
+        bolMineArray = intFrameArray == intFrame
+        objFrameArray.append(_torch_render({k: v[bolMineArray] for k, v in sl.items()}, width, height,
+                                           max_window, eps, chunk_pixels))
+    return torch.stack([f[0] for f in objFrameArray]), torch.stack([f[1] for f in objFrameArray])
 
 
 def _torch_render(sl, width, height, max_window=256, eps=1e-6, chunk_pixels=4_000_000):
