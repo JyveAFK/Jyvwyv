@@ -29,6 +29,9 @@ from jyvenc import render as R
 from jyvenc import io as SIO
 from jyvenc import light as LT
 from jyvenc import prep
+from jyvenc import rounding as RND
+
+ROUND_AIM = (40.0, 54.0)   # --rounding: lowest and highest quality asked of it, dB against the unrounded blobs
 
 
 # ---------------------------------------------------------------------------
@@ -2116,6 +2119,27 @@ class Encoder:
         return self.export_rows(torch.cat([self.P.frozen, self.P.raw.detach()]),
                                 torch.cat([self.P.frozen_bounds, self.P.bounds]))
 
+    def round_for_file(self, rows, bounds, parent, groups, ids, origin=0.0):
+        """--rounding: round what goes into a file so the rounding error stays that far
+        below the encode's own error in frames ids. rows and groups are in the file's
+        own time, which starts at origin. Returns (rows, bounds, groups)."""
+        if self.a.rounding <= 0 or self.a.full or rows.shape[0] == 0:
+            return rows, bounds, groups
+        origin = 0.0 if self.still else origin
+        vals = []
+        with torch.no_grad():
+            for i in ids[::max(1, len(ids) // 12)]:
+                img, _ = R.render(M.slice_at(rows, bounds, self.frame_time(i) - origin, period=self.period,
+                                             parent=parent, groups=groups),
+                                  self.W, self.H, max_window=self.a.max_window)
+                vals.append(psnr(float(((img - self.target(i)) ** 2).mean())))
+        own = sum(vals) / len(vals)
+        aim = min(max(own + self.a.rounding, ROUND_AIM[0]), ROUND_AIM[1])
+        out = RND.round_blobs(rows, bounds, [self.frame_time(i) - origin for i in ids], self.W, self.H, aim,
+                              period=self.period, parent=parent, groups=groups, max_window=self.a.max_window,
+                              batch=self.a.batch, log=log)
+        return out[:3]
+
     def export_rows(self, rows, bounds):
         """Blob rows and bounds as they go into a file: negligible motion snapped to
         zero, hard bounds tightened to where each blob is actually visible."""
@@ -2308,6 +2332,9 @@ class SceneFolder:
         h_ = 0.5 / max(self.fr.fps, 1e-6)
         lt = enc.fit_light(rows_clip, bounds_clip, parent, groups_clip, origin - h_, origin + e["length"] - h_)
         lt = LT.shift(lt, -origin) if lt is not None else None
+        f0, f1 = self.local[k]
+        ids = list(range(f0, f1 + 1))
+        rows, bounds, groups = enc.round_for_file(rows, bounds, parent, groups, ids, origin)
         size, _ = SIO.save(path, rows, bounds, self.fr.src_w, self.fr.src_h, enc.aspect,
                            0.0 if enc.still else self.fr.fps, e["length"], compact=not self.a.full,
                            loop=enc.period > 0, parent=parent, groups=groups, light=lt,
@@ -2317,8 +2344,6 @@ class SceneFolder:
         dev = enc.dev
         fr_rows, fr_b = d["rows"].to(dev), d["bounds"].to(dev)
         fr_p, fr_g = d["parent"].to(dev), d["groups"].to(dev)
-        f0, f1 = self.local[k]
-        ids = list(range(f0, f1 + 1))
         step = max(1, len(ids) // 12)
         vals = []
         img = None
@@ -2487,6 +2512,9 @@ def build_parser():
     g.add_argument("--seed", type=int, default=0)
     g = p.add_argument_group("output")
     g.add_argument("--no-snap", dest="snap", action="store_false", help="keep tiny motion values instead of rounding them to zero")
+    g.add_argument("--rounding", type=float, default=15.0, help="smaller files: round every stored value only as "
+                   "finely as the picture needs, keeping the rounding error this many dB below the encode's own "
+                   "error. Higher = closer to the unrounded blobs, bigger file; 0 = off")
     g.add_argument("--full", action="store_true", help="store blobs at full 32-bit precision (96 instead of 60 bytes each; compact is visually identical)")
     g.add_argument("--log-every", type=int, default=50)
     g.add_argument("--preview-every", type=int, default=0, help="save target|render PNGs every N iterations (0 = only at the end)")
@@ -2682,9 +2710,11 @@ def main():
     rows, bounds = enc.all_rows()
     duration = 0.0 if enc.still else fr.duration
     lt = enc.fit_light(rows, bounds, enc.all_parents(), enc.P.groups) if enc.flash_store else None
+    rows, bounds, groups = enc.round_for_file(rows, bounds, enc.all_parents(), enc.P.groups.detach(),
+                                              list(range(len(fr.times))))
     size, raw_size = SIO.save(a.output, rows, bounds, fr.src_w, fr.src_h, enc.aspect,
                               0.0 if enc.still else fr.fps, duration, compact=not a.full,
-                              loop=enc.period > 0, parent=enc.all_parents(), groups=enc.P.groups, light=lt,
+                              loop=enc.period > 0, parent=enc.all_parents(), groups=groups, light=lt,
                               grey=a.grey, matte=fr.matte)
     n_members = int((enc.all_parents() >= 0).sum())
     log(f"[save] {a.output}: {rows.shape[0]} blobs ({n_members} in groups), {size / 1024:.1f} KiB "

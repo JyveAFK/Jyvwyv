@@ -762,6 +762,7 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
 | Dark scenes | `--dark-boost` |
 | Detail on moving things | `--motion-boost`, `--motion-thresh`; also `--min-life`, `--smooth` |
 | Largest blob | `--max-window` (footprint in fit pixels; raise for big flat areas) |
+| File size against exactness | `--rounding` (see [File size](#6-file-size)) |
 | Full 32-bit precision | `--full` (compact 60-byte records are the default and visually identical) |
 
 ### How encoding works
@@ -846,11 +847,27 @@ Files are compressed (zstd with `zstandard` installed, otherwise deflate). Each
 blob takes about 64 bytes before compression (100 with `--full`); how much
 compression saves depends on the content: exact zeros (static blobs, group
 members with no motion of their own, snapped values) compress to almost nothing.
+
+Before writing, the encoder rounds every value only as finely as the picture needs
+(`--rounding`, on by default). It draws the finished blobs at every frame, measures
+how much each stored number changes the picture, and gives each one just enough
+digits; the leftover digits are noise that doesn't compress. This cuts files to
+about 45% of their size. Fresh encodes of two real clips (240 wide):
+
+| Clip | `--rounding 0` | default | Quality |
+|---|---|---|---|
+| Dredd, loop | 74.5 KiB | 32.9 KiB | 35.06 to 34.90 dB |
+| Animation, `--poses` | 83.8 KiB | 37.5 KiB | 31.70 to 31.60 dB |
+
+The file format is the same, so every player reads these files. `--full` files are
+not rounded.
+
 Fewer blobs is still the main lever. In the encoder:
 
 | Setting | Effect |
 |---|---|
 | `--max-prims` lower | fewer blobs alive at once: the main size control |
+| `--rounding` lower (default 15) | coarser rounding: how many dB the rounding error stays below the encode's own error; 0 = off |
 | `--spawn-count` lower, `--spawn-every` higher | blobs are added more slowly |
 | `--min-size` higher, `--blur`, `--error-floor` higher | less fine detail to chase |
 | `--fit-width` lower | less detail visible to the encoder (and faster) |
@@ -865,8 +882,13 @@ From an existing file, without the source video:
 ```
 python shrink.py big.jyvw small.jyvw --keep 0.5 --refit 1000
 python shrink.py big.jyvw small.jyvw --target-kb 500 --refit 1500
-python shrink.py old_full.jyvw same_compact.jyvw          # no flags: just converts to compact
+python shrink.py old.jyvw smaller.jyvw --width 640        # keeps every blob, only rounds the values
 ```
+
+The last form suits files made before `--rounding` existed: they come out at
+40-56% of their size, about 45-50 dB from the original in tests. Set `--width` to
+the width the file was fitted at, so small blobs are measured properly;
+`--rounding` sets how close to stay (dB, 0 = off).
 
 `--target-kb` is measured before compression, so the file comes out at or under
 it. `shrink.py` keeps the most important blobs (weight x area x time on screen).

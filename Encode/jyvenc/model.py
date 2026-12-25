@@ -286,21 +286,26 @@ def slice_at(rows, bounds, t, period=0.0, parent=None, groups=None):
     return dict(mean=mean, scale=scale, theta=theta, color=color, weight=weight)
 
 
+@torch.no_grad()
+def shown(rows, bounds, fltTimeArray, period=0.0):
+    """Which blobs show at which of the B times: (time index, row index) pairs."""
+    fltDtArray = fltTimeArray[:, None] - rows[None, :, T0]
+    if period > 0:
+        fltDtArray = wrap_dt(fltDtArray, period)
+    fltPeakArray = weight_of(rows[:, OP]) * torch.exp(-0.5 * (fltDtArray / rows[None, :, LOG_ST].exp()) ** 2)
+    bolShownArray = fltPeakArray > 1e-4             # the renderer's own limit (fade-in only lowers it)
+    if period <= 0:
+        bolShownArray &= (fltTimeArray[:, None] >= bounds[None, :, 0]) & (fltTimeArray[:, None] <= bounds[None, :, 1])
+    return bolShownArray.nonzero(as_tuple=True)
+
+
 def slice_frames(rows, bounds, fltTimeArray, period=0.0, parent=None, groups=None):
     """slice_at() for several times at once, with only the blobs that show at each.
 
     fltTimeArray: (B,) tensor of times. Returns slice_at's dict (one row per blob
     and time it shows at) and which of the B times each row belongs to.
     """
-    with torch.no_grad():
-        fltDtArray = fltTimeArray[:, None] - rows[None, :, T0]
-        if period > 0:
-            fltDtArray = wrap_dt(fltDtArray, period)
-        fltPeakArray = weight_of(rows[:, OP]) * torch.exp(-0.5 * (fltDtArray / rows[None, :, LOG_ST].exp()) ** 2)
-        bolShownArray = fltPeakArray > 1e-4             # the renderer's own limit (fade-in only lowers it)
-        if period <= 0:
-            bolShownArray &= (fltTimeArray[:, None] >= bounds[None, :, 0]) & (fltTimeArray[:, None] <= bounds[None, :, 1])
-        intFrameArray, intRowArray = bolShownArray.nonzero(as_tuple=True)
+    intFrameArray, intRowArray = shown(rows, bounds, fltTimeArray, period)
     dicSlice = slice_at(rows[intRowArray], bounds[intRowArray], fltTimeArray[intFrameArray], period=period,
                         parent=parent[intRowArray] if parent is not None else None, groups=groups)
     return dicSlice, intFrameArray

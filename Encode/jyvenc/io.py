@@ -19,7 +19,8 @@ Version 3 (written by this version), little endian:
 
   Payload: one column after another (all values of a field together, which
   compresses far better than whole records). Blobs are ordered by group, then
-  by start time.
+  by start time, then left to right. The encoder rounds the values first
+  (rounding.py); they are still ordinary floats.
     i32[N]   t_start, in ticks of 1/10000 s, each stored as the difference from
              the previous blob's (the first from 0). Clamped to the clip +-10 s.
     f32[N]   t_end - t_start
@@ -521,8 +522,10 @@ def save(path, rows, bounds, src_w, src_h, aspect, fps, duration, compact=True, 
     parent, groups = compact_groups(parent, groups)
     f = to_file_rows(rows, bounds)
     # blobs of the same group sit together (their zero own-motion values then
-    # compress better), ordered by start time within each group
-    order = torch.from_numpy(np.lexsort((f[:, 0].numpy(), parent.numpy())))
+    # compress better), ordered by start time within each group, and left to right
+    # where blobs start together (stills, loops, cuts), so neighbours share digits
+    ticks = np.round(np.clip(f[:, 0].numpy().astype(np.float64), -10.0, max(duration, 0.0) + 10.0) * TICKS)
+    order = torch.from_numpy(np.lexsort((f[:, 4].numpy(), ticks, parent.numpy())))
     f = f[order].numpy().astype(np.float64)
     parent = parent[order].numpy()
 

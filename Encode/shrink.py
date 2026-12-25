@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make a smaller .jyvw from an existing one, without the source video.
 
-    python shrink.py big.jyvw small.jyvw                     # just convert to compact records
+    python shrink.py big.jyvw small.jyvw                     # just store it more compactly
     python shrink.py big.jyvw small.jyvw --keep 0.5 --refit 1000
     python shrink.py big.jyvw small.jyvw --target-kb 500 --refit 1500
 
@@ -11,7 +11,8 @@ Steps:
   3. optionally --refit: re-optimise the kept blobs so they reproduce the ORIGINAL
      file's frames (the big file acts as the source video), which recovers much
      of the quality lost by dropping blobs
-  4. write compact 60-byte records (or --full for 96-byte ones)
+  4. round every value only as finely as the picture needs (--rounding, 0 = off)
+  5. write compact 60-byte records (or --full for 96-byte ones, not rounded)
 """
 
 import argparse
@@ -25,6 +26,7 @@ import torch
 from jyvenc import io as SIO
 from jyvenc import model as M
 from jyvenc import render as R
+from jyvenc import rounding as RND
 from encode import ssim, psnr, fmt_time, log
 
 
@@ -61,6 +63,8 @@ def main():
     g.add_argument("--max-blobs", type=int, help="keep at most this many blobs")
     g.add_argument("--target-kb", type=float, help="aim for this file size in KiB")
     p.add_argument("--full", action="store_true", help="write 96-byte full-precision records (default: 60-byte compact)")
+    p.add_argument("--rounding", type=float, default=48.0, help="round every value only as finely as the picture needs: "
+                   "how close (dB) it stays to the unrounded one. Higher = closer, bigger file; 0 = off")
     p.add_argument("--refit", type=int, default=0, help="iterations re-fitting kept blobs to the original (0 = off)")
     p.add_argument("--width", type=int, default=320, help="resolution used for refitting and the quality report")
     p.add_argument("--samples-per-second", type=float, default=8, help="time slices of the original used as refit targets")
@@ -164,6 +168,10 @@ def main():
 
     if PERIOD > 0:
         new_rows[:, M.T0] = new_rows[:, M.T0].remainder(PERIOD)
+    if a.rounding > 0 and a.compact:
+        new_rows, new_bounds, GROUPS, _ = RND.round_blobs(
+            new_rows, new_bounds, RND.frame_times(d["duration"], d["fps"]), W, H, a.rounding, period=PERIOD,
+            parent=new_parent, groups=GROUPS, max_window=1024, log=log)
     SIO.save(a.output, new_rows, new_bounds, d["src_w"], d["src_h"], d["aspect"], d["fps"], d["duration"],
              compact=a.compact, loop=PERIOD > 0, parent=new_parent, groups=GROUPS, light=d.get("light"),
              grey=bool(d.get("grey")), matte=d.get("matte"))
