@@ -83,6 +83,8 @@ def make_steps(clips, work, videos, quick):
     encode("still", "still image", clips["still"], ["--max-prims", "4000", *iters(800)], folder=False)
     encode("drawn", "--poses, for drawn animation", clips["test"],
            ["--seconds", "2", "--poses", "--max-prims", "4000", *iters(800)])
+    encode("shapes", "--poses --big-shapes, against drawn", clips["test"],
+           ["--seconds", "2", "--poses", "--big-shapes", "--max-prims", "4000", *iters(800)])
     encode("grey", "--grey, --stabilize, --holds", clips["dark"],
            ["--seconds", "2", "--grey", "--stabilize", "--holds", "drop", "--max-prims", "4000", *iters(800)])
     encode("many", "30,000 blobs: speed and memory", clips["test"],

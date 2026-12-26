@@ -21,7 +21,7 @@ How-to docs: [Encode/README.md](Encode/README.md) (install, options, recipes),
 
 | Script | What it does | Uses |
 |---|---|---|
-| `encode.py` | The encoder: video / GIF / image(s) → `.jyvw`. `Encoder` fits blobs window by window (spawning, splitting, merging, pruning, groups, light track, `--poses`, wisp removal); `SceneFolder` handles scene-folder encodes (`scenes.json`, `--only N`, partial loading) | everything in `jyvenc/` |
+| `encode.py` | The encoder: video / GIF / image(s) → `.jyvw`. `Encoder` fits blobs window by window (spawning, `--big-shapes`, splitting, merging, pruning, groups, light track, `--poses`, wisp removal); `SceneFolder` handles scene-folder encodes (`scenes.json`, `--only N`, partial loading) | everything in `jyvenc/` |
 | `analyze.py` | Quick look at a video; suggests settings, per scene with `--per-scene`, and writes a batch file (`--script`) into the output folder | `jyvenc/analyze.py`, `io`, `assemble.parse_numbers` |
 | `assemble.py` | Joins scene files (or any clips) end to end into one `.jyvw` | `jyvenc/assemble.py` |
 | `stream.py` | Cuts a `.jyvw` into short parts plus `manifest.json` for streaming | `jyvenc/stream.py` |
