@@ -46,7 +46,9 @@ How-to docs: [Encode/README.md](Encode/README.md) (install, options, recipes),
 ## Encode/tools/
 
 `eval_jyvw.py` (quality per frame against the source), `check_gpu.py` and
-`compare_devices.py` (renderer and GPU/CPU agreement), and `make_*_clip.py`
+`compare_devices.py` (renderer and GPU/CPU agreement), `gpu_test.py` (runs the
+encoder and tools end to end on the GPU, one results file, before/after
+comparison), and `make_*_clip.py`
 (synthetic test clips: test, dark, loop, pan).
 
 ## Player/ — Godot project
@@ -89,4 +91,5 @@ jsDelivr. `samples/` holds base64 copies of clips (`.jyvw.txt`) and two stream f
   `jyvw_slice_bin.glsl` and the web shader.
 - **Player key, HUD or panel:** `Player/jyvw/jyvw_player.gd`; editing tools in
   `jyvw_debug.gd`; picture options in `jyvw_picture.gd` plus `jyvw_raster.glsl`.
+- **Checking a change on a real GPU:** `Encode/tools/gpu_test.py`.
 - **Checking quality:** `Encode/tools/eval_jyvw.py`, or `play.py` to render frames.

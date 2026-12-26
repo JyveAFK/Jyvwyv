@@ -429,7 +429,7 @@ def _load_gif(path, fit_width, sample_fps, max_seconds, start, blur, log):
 
 # ---------------------------------------------------------------------------
 def to_file_rows(rows, bounds):
-    out = torch.zeros(rows.shape[0], FLOATS)
+    out = torch.zeros(rows.shape[0], FLOATS, device=rows.device)
     out[:, 0:2] = bounds[:, 0:2]
     out[:, 23] = bounds[:, 2]
     out[:, 2] = rows[:, M.T0]
@@ -448,7 +448,7 @@ def to_file_rows(rows, bounds):
 
 
 def from_file_rows(f):
-    rows = torch.zeros(f.shape[0], M.D)
+    rows = torch.zeros(f.shape[0], M.D, device=f.device)
     rows[:, M.T0] = f[:, 2]
     rows[:, M.LOG_ST] = f[:, 3]
     rows[:, M.MU] = f[:, 4:6]

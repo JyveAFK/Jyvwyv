@@ -21,6 +21,7 @@ jyvenc/     model.py (blob maths), render.py (renderer), io.py (frame loading + 
             prep.py, light.py, analyze.py, assemble.py, stream.py (see ../CODEMAP.md)
 tools/      eval_jyvw.py      quality per second vs the source, incl. dark areas
             check_gpu.py / compare_devices.py   renderer and GPU-vs-CPU checks
+            gpu_test.py       tests and times everything on your GPU, one results file
             make_test_clip.py / make_dark_clip.py / make_loop_clip.py / make_pan_clip.py   synthetic test clips
 ```
 
@@ -947,6 +948,15 @@ the full file. Looping files stay looping.
   ```
   Prints PSNR per second, PSNR in dark areas, and the worst frames, so a problem
   confined to part of the clip doesn't hide in an average.
+- **Everything on your GPU, before and after a change:**
+  ```
+  python tools/gpu_test.py --out before.txt
+  python tools/gpu_test.py --out after.txt --compare before.txt
+  ```
+  Encodes its own short clips with different options right through to a saved file,
+  then shrinks, plays and checks one. The results file has time, speed, GPU memory,
+  blobs, file size and quality per step, and the error if one stops. Add
+  `--video clip.mp4` to include 2 s of your own clip, or `--quick` to only look for crashes.
 - **Godot debug view (press D in the player):** coverage, dominant-blob and
   life-stage views, blob outlines and motion arrows, click a blob to see all its
   values and its path, and a timeline of live blobs.
