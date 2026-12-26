@@ -809,9 +809,10 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
    rebuilt in every window.
 3. The clip is split into `--segment`-second windows (or one window with
    `--loop`). Each scene starts with a coarse grid of long-lived blobs.
-4. **Coarse to fine:** the first `--coarse-frac` of each window's iterations run
+4. **Coarse to fine:** in each scene's first window, the first `--coarse-frac` of the iterations run
    at quarter and then half resolution (`--coarse-levels`), where each step is
    far cheaper and the big structure settles; the rest run at full resolution.
+   Later windows start from blobs that already fit, so they skip this.
 5. Each iteration renders random frames as time slices (with the Warp renderer
    when installed), compares them with the source (L1 + SSIM, dark areas weighted
    by `--dark-boost`) and updates every blob and group-track parameter. Two small
@@ -850,9 +851,10 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
    - blobs created in a window reach back only as far as the previous window, and
      fade in over `--fade` seconds at that edge instead of extrapolating
    - each training frame has a `--replay` chance of being swapped for a frame from
-     the previous window, so carried blobs keep matching what was encoded
-   - blobs already visible in encoded time are never pruned, merged, split or
-     regrouped (they still train)
+     earlier windows (all the time the carried blobs show in), so carried blobs
+     keep matching what was encoded
+   - blobs already visible in encoded time are never pruned, merged, split,
+     regrouped or given another motion by the clean-up afterwards (they still train)
    - a group track used by finished blobs is locked; its carried members continue
      with their own motion
 
