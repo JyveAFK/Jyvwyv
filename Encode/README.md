@@ -927,8 +927,9 @@ the full file. Looping files stay looping.
   climbs, Windows is spilling into system RAM, which is many times slower. Set
   **CUDA - Sysmem Fallback Policy** to **Prefer No Sysmem Fallback** in the NVIDIA
   Control Panel (Manage 3D Settings), so a real shortage stops with a clear message
-  instead. The real need grows with `--max-prims`, `--batch`, `--max-window` and
-  `--fit-width`; lower those if you run out.
+  instead. Merging and the motion search work in small pieces, so high blob counts
+  and a large `--flow-radius` no longer need many GB for them. The rest grows with
+  `--max-prims`, `--batch`, `--max-window` and `--fit-width`; lower those if you run out.
 - **Sending a log:** add `--log run.txt` to any command (encode.py, play.py,
   shrink.py, the tools). The file gets the command line, folder and versions,
   every console line and how the run ended; the console output is unchanged.

@@ -229,6 +229,13 @@ def plan_segments(frames, seg_len, cuts, ends=None):
 
 
 # ---------------------------------------------------------------------------
+# Searches that compare many things with many others work through them in pieces of
+# about this many comparisons, so their memory stays level however many blobs there are.
+PAIR_PIECE = 16_000_000      # blob pairs looked at together when merging (about 0.5 GB)
+PAIR_TEST_PIECE = 500_000    # close pairs put through merge's exact test together
+MATCH_PIECE = 8_000_000      # pixel comparisons made together in the motion search (about 0.4 GB)
+
+
 class Encoder:
     def __init__(self, args, frames, device):
         self.a = args
@@ -889,6 +896,7 @@ class Encoder:
         py, px = [g.reshape(-1) for g in torch.meshgrid(po, po, indexing="ij")]
         sy, sx = [g.reshape(-1) for g in torch.meshgrid(so, so, indexing="ij")]
         vel = torch.zeros(src.shape[0], 2, device=self.dev)
+        step = max(1, MATCH_PIECE // (sy.numel() * py.numel()))   # points matched together
         for f in src.unique().tolist():
             # neighbour inside the same scene (forward if possible)
             j = f + 1 if f + 1 < n_frames and self.frame_time(f + 1) <= scene[1] else f - 1
@@ -898,21 +906,21 @@ class Encoder:
                 continue
             dt = self.wrap(self.frame_time(j) - self.frame_time(f))
             A, B = self.target_full(f), self.target_full(j)
-            sel = (src == f).nonzero().squeeze(1)
-            cx, cy = x[sel], y[sel]
-            ay = (cy[:, None] + py[None]).clamp(0, self.H0 - 1)
-            ax = (cx[:, None] + px[None]).clamp(0, self.W0 - 1)
-            pa = A[ay, ax]                                         # (k, 49, 3)
-            by = (ay[:, None, :] + sy[None, :, None]).clamp(0, self.H0 - 1)
-            bx = (ax[:, None, :] + sx[None, :, None]).clamp(0, self.W0 - 1)
-            pb = B[by, bx]                                         # (k, S, 49, 3)
-            sad = (pb - pa[:, None]).abs().mean((2, 3))            # (k, S)
-            best = sad.argmin(1)
-            zero = sad[:, (sy == 0) & (sx == 0)].squeeze(1)
-            texture = pa.std(1).mean(1)
-            ok = (sad.gather(1, best[:, None]).squeeze(1) < zero * 0.7) & (texture > 0.02)
-            v = torch.stack([sx[best], sy[best]], 1).float() / self.W0 / dt
-            vel[sel] = torch.where(ok[:, None], v, torch.zeros_like(v))
+            for sel in (src == f).nonzero().squeeze(1).split(step):
+                cx, cy = x[sel], y[sel]
+                ay = (cy[:, None] + py[None]).clamp(0, self.H0 - 1)
+                ax = (cx[:, None] + px[None]).clamp(0, self.W0 - 1)
+                pa = A[ay, ax]                                         # (k, 49, 3)
+                by = (ay[:, None, :] + sy[None, :, None]).clamp(0, self.H0 - 1)
+                bx = (ax[:, None, :] + sx[None, :, None]).clamp(0, self.W0 - 1)
+                pb = B[by, bx]                                         # (k, S, 49, 3)
+                sad = (pb - pa[:, None]).abs().mean((2, 3))            # (k, S)
+                best = sad.argmin(1)
+                zero = sad[:, (sy == 0) & (sx == 0)].squeeze(1)
+                texture = pa.std(1).mean(1)
+                ok = (sad.gather(1, best[:, None]).squeeze(1) < zero * 0.7) & (texture > 0.02)
+                v = torch.stack([sx[best], sy[best]], 1).float() / self.W0 / dt
+                vel[sel] = torch.where(ok[:, None], v, torch.zeros_like(v))
         return vel
 
     @torch.no_grad()
@@ -1061,81 +1069,103 @@ class Encoder:
         col = torch.sigmoid(r[:, M.COL])
         speed = r[:, M.VEL].norm(dim=1)
 
-        # cheap candidate filter on positions/colours at each blob's own t0
-        dt = self.wrap(t0[:, None] - t0[None, :]).abs()
-        reach = 3 * (size[:, None] + size[None, :]) + (speed[:, None] + speed[None, :]) * dt
-        cand = (torch.cdist(r[:, M.MU], r[:, M.MU]) < reach)
-        cand &= torch.cdist(col, col) < 2 * a.merge_color
-        if not self.still:
-            cand &= dt < 0.5 * (st[:, None] + st[None, :])
-        locked = young | self.protected()
-        cand &= ~locked[:, None] & ~locked[None, :]
-        cand &= P.parent[:, None] == P.parent[None, :]      # only blobs following the same track
-        cand &= P.static[:, None] == P.static[None, :]
-        if self.poses_on:
-            # --poses: only blobs that are cut at the same moments (the same drawing)
-            hb = 0.5 / max(self.fr.fps, 1e-6)
-            cand &= ((P.bounds[:, None, 0] - P.bounds[None, :, 0]).abs() < hb) \
-                & ((P.bounds[:, None, 1] - P.bounds[None, :, 1]).abs() < hb)
-        cand = torch.triu(cand, diagonal=1)
-        pi, pj = cand.nonzero(as_tuple=True)
-        if pi.numel() == 0:
-            return 0, False
-
-        # exact test at the mass-weighted mid time
         mass = M.weight_of(r[:, M.OP]) * r[:, M.LOG_S].sum(1).exp() * st   # weight x area x life
-        pa = mass[pi] / (mass[pi] + mass[pj])
-        pb = 1 - pa
-        tm = t0[pi] + pb * self.wrap(t0[pj] - t0[pi])
-        if self.still:
-            tm = torch.zeros_like(tm)
-        unbounded = torch.tensor([[-1e9, 1e9, 0.0]], device=self.dev).expand(pi.numel(), 3)
-        A = self.slice(r[pi], unbounded, tm)   # shapes/colours of both blobs at tm
-        B = self.slice(r[pj], unbounded, tm)
-        sa = A["scale"].max(1).values
-        sb = B["scale"].max(1).values
-        d = (A["mean"] - B["mean"]).norm(dim=1)
-        cdiff = (A["color"] - B["color"]).norm(dim=1)
-        va = r[pi, M.VEL] + r[pi, M.ACC] * self.wrap(tm - t0[pi])[:, None]
-        vb = r[pj, M.VEL] + r[pj, M.ACC] * self.wrap(tm - t0[pj])[:, None]
-        drift = (va - vb).norm(dim=1) * torch.minimum(st[pi], st[pj]) if not self.still else torch.zeros_like(d)
-        ok = (d < a.merge_dist * (sa + sb)) & (cdiff < a.merge_color) & (drift < 0.5 * (sa + sb))
-        if not ok.any():
+        free = (~(young | self.protected())).nonzero().squeeze(1)
+
+        def near_pairs(u, v):
+            """Cheap filter on positions/colours at each blob's own t0: which of the
+            blobs u might merge with which of v. Returns a (u, v) mask."""
+            dt = self.wrap(t0[u][:, None] - t0[v][None, :]).abs()
+            reach = 3 * (size[u][:, None] + size[v][None, :]) + (speed[u][:, None] + speed[v][None, :]) * dt
+            cand = torch.cdist(r[u][:, M.MU], r[v][:, M.MU]) < reach
+            cand &= torch.cdist(col[u], col[v]) < 2 * a.merge_color
+            if not self.still:
+                cand &= dt < 0.5 * (st[u][:, None] + st[v][None, :])
+            cand &= P.parent[u][:, None] == P.parent[v][None, :]      # only blobs following the same track
+            cand &= P.static[u][:, None] == P.static[v][None, :]
+            if self.poses_on:
+                # --poses: only blobs that are cut at the same moments (the same drawing)
+                hb = 0.5 / max(self.fr.fps, 1e-6)
+                cand &= ((P.bounds[u][:, None, 0] - P.bounds[v][None, :, 0]).abs() < hb) \
+                    & ((P.bounds[u][:, None, 1] - P.bounds[v][None, :, 1]).abs() < hb)
+            return cand
+
+        def pair_state(pi, pj):
+            """Both blobs of each pair at the pair's mass-weighted mid time."""
+            pa = mass[pi] / (mass[pi] + mass[pj])
+            pb = 1 - pa
+            tm = t0[pi] + pb * self.wrap(t0[pj] - t0[pi])
+            if self.still:
+                tm = torch.zeros_like(tm)
+            unbounded = torch.tensor([[-1e9, 1e9, 0.0]], device=self.dev).expand(pi.numel(), 3)
+            A = self.slice(r[pi], unbounded, tm)   # shapes/colours of both blobs at tm
+            B = self.slice(r[pj], unbounded, tm)
+            va = r[pi, M.VEL] + r[pi, M.ACC] * self.wrap(tm - t0[pi])[:, None]
+            vb = r[pj, M.VEL] + r[pj, M.ACC] * self.wrap(tm - t0[pj])[:, None]
+            return pa, pb, tm, A, B, va, vb
+
+        def exact_test(pi, pj):
+            """The pairs that really are alike, with the cost of merging each."""
+            _, _, _, A, B, va, vb = pair_state(pi, pj)
+            sa = A["scale"].max(1).values
+            sb = B["scale"].max(1).values
+            d = (A["mean"] - B["mean"]).norm(dim=1)
+            cdiff = (A["color"] - B["color"]).norm(dim=1)
+            drift = (va - vb).norm(dim=1) * torch.minimum(st[pi], st[pj]) if not self.still else torch.zeros_like(d)
+            ok = (d < a.merge_dist * (sa + sb)) & (cdiff < a.merge_color) & (drift < 0.5 * (sa + sb))
+            cost = d / (sa + sb) + cdiff / a.merge_color
+            return pi[ok], pj[ok], cost[ok]
+
+        # every pair once, a block of rows at a time: all pairs at once would take
+        # memory that grows with the square of the number of blobs
+        found = []
+        rows = max(1, PAIR_PIECE // max(free.numel(), 1))
+        for k in range(0, free.numel(), rows):
+            v = free[k:]
+            near = torch.triu(near_pairs(v[:rows], v), diagonal=1)
+            ci, cj = near.nonzero(as_tuple=True)
+            del near
+            for x, y in zip(ci.split(PAIR_TEST_PIECE), cj.split(PAIR_TEST_PIECE)):
+                found.append(exact_test(v[x], v[y]))
+        if not sum(f[0].numel() for f in found):
             return 0, False
-        cost = d / (sa + sb) + cdiff / a.merge_color
-        cost = torch.where(ok, cost, torch.full_like(cost, float("inf")))
-        order = torch.argsort(cost)
-        used = torch.zeros(n, dtype=torch.bool, device=self.dev)
+        pi, pj, cost = (torch.cat(c) for c in zip(*found))
+        del found
+
+        # best pairs first, each blob used once
+        order = torch.argsort(cost, stable=True)
+        taken = set()
         chosen = []
-        for o in order.tolist():
-            if not math.isfinite(float(cost[o])) or len(chosen) >= k_max:
+        for part in order.split(4096):
+            for o, i, j in torch.stack([part, pi[part], pj[part]], 1).tolist():
+                if len(chosen) >= k_max:
+                    break
+                if i not in taken and j not in taken:
+                    taken.update((i, j))
+                    chosen.append(o)
+            if len(chosen) >= k_max:
                 break
-            i, j = int(pi[o]), int(pj[o])
-            if used[i] or used[j]:
-                continue
-            used[i] = used[j] = True
-            chosen.append(o)
-        if not chosen:
-            return 0, False
         c = torch.tensor(chosen, device=self.dev)
         i, j = pi[c], pj[c]
-        wa, wb = pa[c][:, None], pb[c][:, None]
-        tmc = tm[c]
+        used = torch.zeros(n, dtype=torch.bool, device=self.dev)
+        used[i] = used[j] = True
+        pa, pb, tmc, A, B, va, vb = pair_state(i, j)
+        wa, wb = pa[:, None], pb[:, None]
 
-        def cov(sl, idx):
-            th = sl["theta"][idx]
-            s2 = sl["scale"][idx] ** 2
+        def cov(sl):
+            th = sl["theta"]
+            s2 = sl["scale"] ** 2
             cs, sn = torch.cos(th), torch.sin(th)
             xx = cs * cs * s2[:, 0] + sn * sn * s2[:, 1]
             yy = sn * sn * s2[:, 0] + cs * cs * s2[:, 1]
             xy = cs * sn * (s2[:, 0] - s2[:, 1])
             return torch.stack([torch.stack([xx, xy], -1), torch.stack([xy, yy], -1)], -2)
 
-        ma, mb = A["mean"][c], B["mean"][c]
+        ma, mb = A["mean"], B["mean"]
         mu = wa * ma + wb * mb
         da, db = (ma - mu)[:, :, None], (mb - mu)[:, :, None]
-        C = wa[:, :, None] * (cov(A, c) + da @ da.transpose(1, 2)) \
-            + wb[:, :, None] * (cov(B, c) + db @ db.transpose(1, 2))
+        C = wa[:, :, None] * (cov(A) + da @ da.transpose(1, 2)) \
+            + wb[:, :, None] * (cov(B) + db @ db.transpose(1, 2))
         # exact 2x2 eigen decomposition (identical on every device, unlike eigh)
         cxx, cxy, cyy = C[:, 0, 0], C[:, 0, 1], C[:, 1, 1]
         half = 0.5 * (cxx - cyy)
@@ -1148,10 +1178,10 @@ class Encoder:
         new[:, M.T0] = tmc
         new[:, M.LOG_S] = torch.stack([major, minor], 1).sqrt().log()
         new[:, M.THETA] = 0.5 * torch.atan2(2 * cxy, cxx - cyy)      # direction of the major axis
-        new[:, M.COL] = M.logit(wa * A["color"][c] + wb * B["color"][c])
+        new[:, M.COL] = M.logit(wa * A["color"] + wb * B["color"])
         new[:, M.OP] = M.weight_inv(torch.maximum(M.weight_of(r[i, M.OP]), M.weight_of(r[j, M.OP])))
         if not self.still:
-            new[:, M.VEL] = wa * va[c] + wb * vb[c]
+            new[:, M.VEL] = wa * va + wb * vb
             new[:, M.ACC] = wa * r[i, M.ACC] + wb * r[j, M.ACC]
             new[:, M.ANG] = wa[:, 0] * r[i, M.ANG] + wb[:, 0] * r[j, M.ANG]
             new[:, M.SRATE] = wa * r[i, M.SRATE] + wb * r[j, M.SRATE]
