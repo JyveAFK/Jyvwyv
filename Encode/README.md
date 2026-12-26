@@ -605,6 +605,38 @@ of `--holds` when it measures drawings that far apart. It replaces `--holds area
 end-of-run line reports how many blobs were cut on both sides, on one side, or
 tracked as smooth motion.
 
+### Big shapes first: `--big-shapes`
+
+```
+python encode.py film.mkv film.jyvw --poses --big-shapes --max-prims 8000 --iters 3000
+```
+
+New blobs normally start as small round dots where the picture is most wrong, and
+have to grow and stretch from there. With `--big-shapes` each new blob starts as
+the largest ellipse that suits the patch it lands on. It grows over neighbouring
+pixels that have a like colour and are wrong in the same way, so it fills a flat
+area, stretches along a bar or a fold, and stops at edges. Later passes, where only
+the details are still wrong, add small and thin blobs over the big ones.
+
+The number is how alike the colours must be: `--big-shapes` alone means 0.03, and
+0.06 or more gave worse results. Put it after the file names. Players need no
+change.
+
+Measured on a CPU at `--fit-width 320 --min-size 0.8`, with and without it:
+
+| Clip | Blobs | `--iters` | Without | With |
+|---|---|---|---|---|
+| anime, 0.5 s | 3000 | 1000 | 32.50 dB, 45.5 KiB | 33.65 dB, 46.3 KiB |
+| anime, 0.5 s | 3000 | 3000 | 35.08 dB, 49.9 KiB | 35.65 dB, 49.8 KiB |
+| the same, fewer blobs with it on | 3000 / 2600 | 3000 | 35.08 dB, 49.9 KiB | 35.15 dB, 42.6 KiB |
+| anime, 1 s | 1000 | 2400 | 30.19 dB, 18.7 KiB | 30.07 dB, 18.6 KiB |
+| anime, painted background, 0.5 s | 1000 | 1200 | 26.29 dB, 15.6 KiB | 26.58 dB, 15.6 KiB |
+| live action, 1 s | 1000 | 1200 | 28.81 dB, 15.4 KiB | 28.73 dB, 15.6 KiB |
+
+So it helps drawn animation with a fair blob budget: about 15% smaller at the same
+quality, or better quality in a short encode. With few blobs and a long encode, or
+on live action, it makes no real difference. It is off unless you ask for it.
+
 ### Fast action: muzzle flashes, recoil, characters on twos over moving backgrounds
 
 Action anime piles several hard cases into a few frames: a muzzle flash for 2
@@ -744,6 +776,7 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
 | Overall detail | `--fit-width` (a maximum: smaller sources keep their own width), `--max-prims` |
 | Ignore fine detail / text | raise `--min-size`, add `--blur`, raise `--error-floor` |
 | Rate blobs are added | `--spawn-every`, `--spawn-count`, `--split-frac`, `--densify-until` |
+| New blobs shaped to fit | `--big-shapes` (see [Big shapes first](#big-shapes-first---big-shapes)) |
 | Fewer, larger blobs | raise `--merge-frac` / `--merge-dist` / `--merge-color`, raise `--min-contrib` |
 | Smoother motion | raise `--smooth` (penalises acceleration, twist, growth, colour drift) |
 | Blob lifetime | `--life` (new blobs), `--min-life`, `--max-life`, `--split-life` |
@@ -799,7 +832,8 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
    - **split:** the highest-gradient blobs split in space, or in time if they
      live longer than `--split-life` (each half gets its own motion curve)
    - **spawn:** add blobs where the error is highest, with velocity seeded by
-     block matching against the neighbouring frame
+     block matching against the neighbouring frame (`--big-shapes`: each shaped to
+     the patch it lands on, one per patch)
 7. **Groups (shared motion):** a few times per window, blobs that move alike
    (velocity within `--group-tol`, similar acceleration, around the same time)
    form a group with its own motion track (position, velocity, acceleration,

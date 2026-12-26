@@ -686,7 +686,7 @@ class Encoder:
         if count <= 0:
             return 0
         pick = frame_ids if len(frame_ids) <= 4 else random.sample(frame_ids, 4)
-        errs, tgts = [], []
+        errs, tgts, misses = [], [], []
         for i in pick:
             img, _ = self.render_frame(i)
             tgt = self.target(i)
@@ -701,6 +701,7 @@ class Encoder:
             e = F.avg_pool2d(e, 5, 1, 2)[0, 0]
             errs.append(e)
             tgts.append(tgt)
+            misses.append(tgt - img)
         err = torch.stack(errs)                               # (S, H, W)
         p = (err.clamp_min(self.a.error_floor) - self.a.error_floor) ** 2
         if p.sum() <= 0:
@@ -722,6 +723,9 @@ class Encoder:
         t0 = torch.tensor([self.frame_time(pick[si]) for si in s.tolist()], device=self.dev)
         life = 1e4 if self.still else self.a.life
         rows = M.make_rows(xy, t0, life, self.init_size, rgb, self.dev, weight=0.7)
+        if self.a.big_shapes > 0:
+            keep = self.shape_spawns(rows, s, y * self.W + x, torch.stack(tgts), torch.stack(misses))
+            rows, xy, s, x, y = rows[keep], rows[keep][:, M.MU], s[keep], x[keep], y[keep]
         static = self.is_static(scene, xy)
         bnd = self.scene_bounds(scene, rows.shape[0])
         posed = single = None
@@ -760,6 +764,85 @@ class Encoder:
         self.P.add(rows, bnd, static=static)
         self.stats["spawned"] += rows.shape[0]
         return rows.shape[0]
+
+    @torch.no_grad()
+    def shape_spawns(self, rows, s, at, tgts, misses):
+        """--big-shapes: start each new blob as the largest ellipse that suits the
+        patch it lands on, instead of a small round dot.
+
+        The ellipse grows step by step: the spread of the pixels under it that have
+        a like colour, and that the picture so far gets wrong in the same way, becomes
+        the next, larger ellipse. So it fills a flat area, stretches along a bar or a
+        fold and stops at edges, and later passes, where only details are still wrong,
+        add small or thin blobs. Where several land on one patch only one is kept.
+
+        rows: the new blobs (place, sizes, angle and colour are changed here); s: which
+        of the frames in tgts each belongs to; at: its pixel there; misses: source minus
+        picture so far. Returns the rows to keep, in order."""
+        n = rows.shape[0]
+        tol = self.a.big_shapes
+        g = torch.linspace(-2.0, 2.0, 13, device=self.dev)
+        gy, gx = [v.reshape(-1) for v in torch.meshgrid(g, g, indexing="ij")]
+        fall = torch.exp(-0.5 * (gx * gx + gy * gy))
+        lo, hi = self.init_size * self.W, self.max_size * self.W      # pixels at this level
+        mu = rows[:, M.MU] * self.W
+        seed = torch.sigmoid(rows[:, M.COL])
+        major = torch.full((n,), lo, device=self.dev)
+        minor = major.clone()
+        ang = torch.zeros(n, device=self.dev)
+        mean = seed
+        misses = F.avg_pool2d(misses.permute(0, 3, 1, 2), 3, 1, 1).permute(0, 2, 3, 1)
+        gap = misses[s, at // self.W, at % self.W]                    # what is wrong at the seed
+        gap2 = (gap * gap).sum(1, keepdim=True).clamp_min(1e-8)
+        for _ in range(8):
+            c, sn = ang.cos()[:, None], ang.sin()[:, None]
+            u, v = gx[None] * major[:, None], gy[None] * minor[:, None]
+            px = mu[:, 0:1] + c * u - sn * v
+            py = mu[:, 1:2] + sn * u + c * v
+            inside = (px >= 0) & (px < self.W) & (py >= 0) & (py < self.H)
+            col = tgts[s[:, None], py.long().clamp(0, self.H - 1), px.long().clamp(0, self.W - 1)]
+            like = torch.exp(-0.5 * ((col - seed[:, None]).abs().amax(-1) / tol) ** 2)
+            w = fall[None] * like * inside
+            miss = misses[s[:, None], py.long().clamp(0, self.H - 1), px.long().clamp(0, self.W - 1)]
+            w = w * ((miss * gap[:, None]).sum(-1) / gap2).clamp(0, 1)
+            tot = w.sum(1, keepdim=True).clamp_min(1e-6)
+            mean = (w[..., None] * col).sum(1) / tot
+            mx, my = (w * px).sum(1, keepdim=True) / tot, (w * py).sum(1, keepdim=True) / tot
+            dx, dy = px - mx, py - my
+            # the falloff hides part of the patch: x3 lets the ellipse grow until edges hold it
+            cxx = 3 * (w * dx * dx).sum(1) / tot[:, 0]
+            cyy = 3 * (w * dy * dy).sum(1) / tot[:, 0]
+            cxy = 3 * (w * dx * dy).sum(1) / tot[:, 0]
+            mu = torch.cat([mx, my], 1)
+            half, mid = 0.5 * (cxx - cyy), 0.5 * (cxx + cyy)
+            rad = torch.sqrt(half * half + cxy * cxy)
+            major = (mid + rad).clamp_min(1e-6).sqrt().clamp(lo, hi)
+            minor = (mid - rad).clamp_min(1e-6).sqrt().clamp(lo, hi)
+            ang = 0.5 * torch.atan2(2 * cxy, cxx - cyy)
+        # half the size, as the falloff reaches well past it; a thin edge or line may
+        # start as thin as blobs get
+        major, minor = (0.5 * major).clamp_min(lo), (0.5 * minor).clamp_min(self.min_size * self.W)
+        # one blob per patch: drop those whose centre lies well inside an earlier one
+        dx = mu[None, :, 0] - mu[:, None, 0]      # [i, j]: j seen from i
+        dy = mu[None, :, 1] - mu[:, None, 1]
+        c, sn = ang.cos()[:, None], ang.sin()[:, None]
+        q = ((c * dx + sn * dy) / major[:, None]) ** 2 + ((c * dy - sn * dx) / minor[:, None]) ** 2
+        size = major * minor
+        hit = (q < 1.0) & (s[:, None] == s[None]) & ((mean[:, None] - mean[None]).abs().amax(-1) < tol)
+        hit &= size[None] > 0.5 * size[:, None]   # a much smaller one is detail inside: stays
+        hit &= (size > 2 * lo * lo)[:, None]
+        hit = hit.cpu()
+        keep = torch.ones(n, dtype=torch.bool)
+        for i in range(n):
+            if keep[i]:
+                later = hit[i].clone()
+                later[:i + 1] = False
+                keep &= ~later
+        rows[:, M.MU] = mu / self.W
+        rows[:, M.LOG_S] = (torch.stack([major, minor], 1) / self.W).log()
+        rows[:, M.THETA] = ang
+        rows[:, M.COL] = M.logit(mean)
+        return keep.nonzero().squeeze(1).to(self.dev)
 
     @torch.no_grad()
     def time_spawns(self, rows, pick, s, x, y, scene, bnd=None):
@@ -2443,6 +2526,10 @@ def build_parser():
     g = p.add_argument_group("densification")
     g.add_argument("--spawn-every", type=int, default=100, help="iterations between spawn/split/prune passes")
     g.add_argument("--spawn-count", type=int, default=200, help="blobs added per spawn pass (rate of addition)")
+    g.add_argument("--big-shapes", type=float, nargs="?", const=0.03, default=0.0,
+                   help="start each new blob as large as the patch of like colour it lands on (stretched along bars and "
+                        "edges) instead of a small dot. The value is how alike the colours must be (0..1; 0.03 if you give "
+                        "none; 0 = off)")
     g.add_argument("--split-frac", type=float, default=0.05, help="fraction of blobs split per pass (highest gradient first)")
     g.add_argument("--densify-until", type=float, default=0.7, help="stop adding blobs after this fraction of a segment's iterations")
     g.add_argument("--prune", type=float, default=0.01, help="remove blobs whose weight drops below this")
