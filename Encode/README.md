@@ -201,7 +201,7 @@ you'll encode at (default 320), and measures:
 
 | Measured | How | Sets |
 |---|---|---|
-| Look: flat-colour animation, or photographic (live action, 3D CG) | flat-colour areas, soft shading, colour count, grain, on the lit part of the picture (dark areas are flat in any footage) | animation: `--min-life 0.03 --error-floor 0.01 --min-size 0.5 --ssim 0.35` |
+| Look: drawn animation, or photographic (live action, 3D CG) | how many edges have flat colour right beside them, on the lit part of the picture, at up to 640 wide (drawings are filled shapes with crisp outlines, even over painted backgrounds). Where there are too few edges: flat areas, soft shading, colour count, grain | animation: `--min-life 0.03 --error-floor 0.01 --min-size 0.5 --ssim 0.35 --big-shapes` |
 | Faces | OpenCV's YuNet detector (finds drawn faces too) | photographic with faces: `--min-life 0.03 --smooth 0.005 --error-floor 0.01 --min-size 0.8 --ssim 0.3`, `--motion-boost 3` |
 | Shake | the same tile measurement as `--stabilize`; only counted where the background tiles agree | `--stabilize` above about 0.35 px from frame to frame |
 | Repeated frames | the same comparison as `--holds drop` | `--holds drop` for animation on twos/threes, or a frame-rate conversion that repeats frames |
@@ -217,7 +217,9 @@ It prints what it found, a command line to paste, and a line on why each
 option is there. These are suggestions from measurements: check the first
 encode. If it gets the look wrong, override it with `--kind animation` or
 `--kind live`. A score between 0.35 and 0.65 is borderline, and the notes say
-what would change.
+what would change. Heavy grain or compression hides the flat colour, so an old or
+low-bitrate copy of a cartoon can read as photographic; soft, smooth CG with few
+hard edges can read as drawn.
 
 **Per scene.** `--per-scene` reads the whole video once (cut detection needs
 every frame; a feature film takes several minutes, with progress and an ETA)
@@ -631,11 +633,16 @@ Measured on a CPU at `--fit-width 320 --min-size 0.8`, with and without it:
 | the same, fewer blobs with it on | 3000 / 2600 | 3000 | 35.08 dB, 49.9 KiB | 35.15 dB, 42.6 KiB |
 | anime, 1 s | 1000 | 2400 | 30.19 dB, 18.7 KiB | 30.07 dB, 18.6 KiB |
 | anime, painted background, 0.5 s | 1000 | 1200 | 26.29 dB, 15.6 KiB | 26.58 dB, 15.6 KiB |
-| live action, 1 s | 1000 | 1200 | 28.81 dB, 15.4 KiB | 28.73 dB, 15.6 KiB |
+| dark anime, 1 s | 1000 | 1200 | 28.81 dB, 15.4 KiB | 28.73 dB, 15.6 KiB |
+| dark anime, 0.5 s | 3000 | 2000 | 33.93 dB, 44.2 KiB | 33.87 dB, 45.1 KiB |
+| flat-colour anime, fast, 0.5 s | 3000 | 2000 | 21.63 dB, 53.5 KiB | 22.29 dB, 54.0 KiB |
+| anime, painted stairs, fast, 0.5 s | 3000 | 2000 | 27.70 dB, 46.4 KiB | 27.28 dB, 42.6 KiB |
+| live action, 0.5 s | 3000 | 2000 | 31.40 dB, 48.4 KiB | 30.93 dB, 47.4 KiB |
 
-So it helps drawn animation with a fair blob budget: about 15% smaller at the same
-quality, or better quality in a short encode. With few blobs and a long encode, or
-on live action, it makes no real difference. It is off unless you ask for it.
+So it helps some drawn shots with a fair blob budget: up to about 15% smaller at
+the same quality, or 0.6 dB better at the same size. On other drawn shots, and with
+few blobs, it comes out about even. It made live action slightly worse. It is off
+unless you ask for it, and `analyze.py` suggests it for drawn footage only.
 
 ### Fast action: muzzle flashes, recoil, characters on twos over moving backgrounds
 
@@ -692,6 +699,12 @@ these (`analyze.py` suggests the options when it sees the signs):
   shake doesn't count). Flashes and recoil frames scored 0.21-0.79 on test
   clips, real cuts 0-0.10. Before this, a 2-second gunfire clip split into 9
   "scenes". `--cut-same 0` brings back the old behaviour.
+- **Cuts into a busy shot are found** (automatic). A cut has to stand out from the
+  motion around it, at 6 times the usual change. A cut from a calm shot into a
+  running one fell short of that, so two shots were fitted as one scene. Now a jump
+  that is 1.5 times every change near it also counts, if under 8% of the picture
+  lines up with the frame before. In 9 minutes of film (live action and CG) this
+  found 19 more cuts, all real. `analyze.py` uses the same test.
 - **Noise is measured in flat areas only** (automatic). On line art, the old
   measurement counted the ink lines as grain (0.018 for an anime clip whose flat
   areas held 0.002), which made the clip look photographic to `analyze.py` and
