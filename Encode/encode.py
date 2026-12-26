@@ -1554,8 +1554,10 @@ class Encoder:
             f"{len(train_ids)} training + {len(replay_ids)} replay frames, {self.P.n} carried blobs, "
             f"{self.P.frozen.shape[0]} frozen")
         # coarse-to-fine: the first --coarse-frac of the iterations run at lower
-        # resolutions (coarsest first), the rest at full resolution
-        levels = a.coarse_levels if self.pyr else 0
+        # resolutions (coarsest first), the rest at full resolution. Only in a scene's
+        # first window: a later one starts from blobs that are already fitted, and
+        # fitting those to a small, soft picture wipes out detail in time that's done
+        levels = a.coarse_levels if self.pyr and self.window_t0 is None else 0
         coarse_iters = int(iters * a.coarse_frac) if levels else 0
         per_level = coarse_iters // levels if levels else 0
 
@@ -1803,7 +1805,7 @@ class Encoder:
                 self.scene_first = self.P.frozen.shape[0]
             # overlap: train on the tail of the previous segment as well so
             # carried-over blobs keep agreeing with what was already encoded,
-            # and replay the rest of the previous segment now and then
+            # and replay the rest of what's encoded now and then
             train = list(ids)
             replay = []
             half = 0.5 / max(fr.fps, 1e-6)
@@ -1811,6 +1813,13 @@ class Encoder:
                 prev_ids = segs[si - 1][2]
                 train = prev_ids[-a.overlap:] + train if a.overlap else train
                 replay = prev_ids[:-a.overlap] if a.overlap else list(prev_ids)
+                # carried blobs can reach back further than that: replay all the time
+                # they show in, or nothing stops them changing it
+                if self.P.n:
+                    r = self.P.raw
+                    t_lo = float(torch.maximum(r[:, M.T0] - 3 * r[:, M.LOG_ST].exp(), self.P.bounds[:, 0]).min())
+                    replay = [i for s0_, s1_, ids_ in segs[:si - 1] if (s0_, s1_) == scene
+                              for i in ids_ if self.frame_time(i) >= t_lo] + replay
                 self.blob_start = self.frame_time(prev_ids[0]) - half
                 self.blob_fade = a.fade
             else:
@@ -1858,7 +1867,8 @@ class Encoder:
         """After a window: blobs that move far while visible with no neighbour moving
         alike (specks that shoot across between frames, dots drifting over flat
         colour) take their neighbours' motion, or none. Kept only if the window's
-        quality at its source frames doesn't drop."""
+        quality at its source frames doesn't drop. Blobs that show in earlier windows
+        are left alone, as that check doesn't cover those."""
         P = self.P
         if P.n == 0 or self.still:
             return
@@ -1885,7 +1895,7 @@ class Encoder:
         tv = vel + gvel                                     # motion on screen
         speed = tv.norm(dim=1) * W
         vis = (6 * st).clamp(max=1.0).minimum((P.bounds[:, 1] - P.bounds[:, 0]).clamp(min=0))
-        fast = ((speed * vis > 12.0) & ~P.static).nonzero().squeeze(1)
+        fast = ((speed * vis > 12.0) & ~P.static & ~self.protected()).nonzero().squeeze(1)
         if fast.numel() == 0:
             return
         size = r[:, M.LOG_S].exp().max(1).values * W
@@ -2612,8 +2622,8 @@ def build_parser():
     g.add_argument("--cut-thresh", type=float, default=0.08, help="min mean frame difference (0..1) for a hard scene cut; it must also be 6x the local motion")
     g = p.add_argument_group("optimiser")
     g.add_argument("--iters", type=int, default=1500, help="max iterations per window")
-    g.add_argument("--coarse-levels", type=int, default=2, help="lower-resolution stages before full res (2 = quarter, then half; 0 = off)")
-    g.add_argument("--coarse-frac", type=float, default=0.3, help="fraction of each window's iterations spent at the lower resolutions")
+    g.add_argument("--coarse-levels", type=int, default=2, help="lower-resolution stages before full res, in the first window of each scene (2 = quarter, then half; 0 = off)")
+    g.add_argument("--coarse-frac", type=float, default=0.3, help="fraction of that window's iterations spent at the lower resolutions")
     g.add_argument("--patience", type=int, default=250, help="early stop: compare the loss over this many iterations (0 = never stop early)")
     g.add_argument("--min-improve", type=float, default=0.001, help="early stop when the loss improves by less than this fraction over --patience iterations")
     g.add_argument("--target-psnr", type=float, default=0.0, help="early stop a window once it reaches this quality in dB (0 = off)")
