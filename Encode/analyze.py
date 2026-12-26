@@ -7,7 +7,7 @@
                                                 # one command per group of similar scenes
     python analyze.py cartoon.mp4 --quality best --fit-width 480
 
-It measures the look (flat-colour animation, or photographic: live action and
+It measures the look (drawn animation, or photographic: live action and
 3D CG), shake, animation on twos/threes, faces (with OpenCV), how much and how
 fast things move, grain, darkness, detail and scene cuts, then prints what it
 found, a ready-to-paste encode.py command line, and why each option is there.
@@ -34,7 +34,7 @@ from jyvenc.assemble import parse_numbers
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tga", ".tif", ".tiff"}
 ORDER = ["--crop", "--fit-width", "--holds", "--poses", "--stabilize", "--max-prims", "--spawn-count", "--iters", "--batch",
          "--min-life", "--smooth", "--flow-radius", "--motion-boost", "--error-floor", "--min-size", "--ssim",
-         "--denoise", "--dark-boost", "--loop"]
+         "--big-shapes", "--denoise", "--dark-boost", "--loop"]
 
 
 def log(msg):
@@ -142,7 +142,7 @@ def main():
     p.add_argument("--quality", default="good", choices=["fast", "good", "best"],
                    help="fast: --iters 1500 --batch 2; good: 3000/4; best: 5000/4 and more blobs")
     p.add_argument("--kind", default="auto", choices=["auto", "animation", "live"],
-                   help="override the look: animation (flat colour) or live (live action, 3D CG)")
+                   help="override the look: animation (drawn) or live (live action, 3D CG)")
     p.add_argument("--loop", action="store_true", help="you want the clip to loop seamlessly: the command uses "
                    "--loop (the whole clip fitted as one window, so the blob budget covers all of it) and the "
                    "report says how well the end runs into the start")
@@ -243,10 +243,10 @@ def main():
         other = "live" if anim else "animation"
         alt, _, _, _, _ = A.suggest(s, W, H, a.quality, other)
         notes.append(f"the look is borderline (score {score:.2f}). If it's really "
-                     f"{'live action / 3D CG' if other == 'live' else 'flat-colour animation'}, use "
+                     f"{'live action / 3D CG' if other == 'live' else 'drawn animation'}, use "
                      f"--kind {other} for: " + (" ".join(f + (' ' + v if v else '') for f, v, _ in alt
                                                          if f in ('--min-life', '--smooth', '--error-floor',
-                                                                  '--min-size', '--ssim')) or "the defaults"))
+                                                                  '--min-size', '--ssim', '--big-shapes')) or "the defaults"))
 
     if not a.per_scene:
         flags = build(opts, base)

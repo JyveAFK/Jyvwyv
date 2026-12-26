@@ -180,13 +180,7 @@ def detect_cuts(frames, thresh):
         return []
     d = np.array([np.abs(frames.data[i].astype(np.float32) - frames.data[i - 1]).mean() / 255.0
                   for i in range(1, n)])
-    cuts = []
-    for k, v in enumerate(d):
-        local = np.median(d[max(0, k - 8):k + 9])
-        # a cut is a big jump that also stands out from the surrounding motion
-        if v > thresh and v > 6.0 * local:
-            cuts.append(k + 1)
-    return cuts
+    return [k + 1 for k in range(len(d)) if prep.is_cut_jump(d, k, thresh, lambda i: frames.data[i])]
 
 
 BRIEF_LIFE = 0.12        # s: blobs shorter-lived than this may have strong weights
@@ -2619,7 +2613,7 @@ def build_parser():
     g.add_argument("--cut-same", type=float, default=0.16, help="a big jump where at least this share of the "
                    "picture still lines up with the frame before isn't a scene cut: muzzle flashes, explosions, "
                    "recoil shake (real cuts score 0-0.10; 0 = every big jump is a cut, as before)")
-    g.add_argument("--cut-thresh", type=float, default=0.08, help="min mean frame difference (0..1) for a hard scene cut; it must also be 6x the local motion")
+    g.add_argument("--cut-thresh", type=float, default=0.08, help="min mean frame difference (0..1) for a hard scene cut; it must also stand out from the motion around it")
     g = p.add_argument_group("optimiser")
     g.add_argument("--iters", type=int, default=1500, help="max iterations per window")
     g.add_argument("--coarse-levels", type=int, default=2, help="lower-resolution stages before full res, in the first window of each scene (2 = quarter, then half; 0 = off)")

@@ -497,6 +497,29 @@ SAME_SHOT = 0.16     # a jump where at least this share of the picture still lin
                      # (on test clips: flashes and recoil 0.21-0.79, real cuts 0-0.10)
 
 
+SAME_SHOT_BUSY = 0.08    # the same limit for a jump that stands out less, next to a shot full of motion
+
+
+def is_cut_jump(d, j, thresh, get):
+    """Could the change d[j] (mean difference from frame j to frame j + 1, 0..1) be a
+    hard cut? get(i) returns frame i. The analyser and the encoder both use this.
+
+    A cut is a big jump that also stands out from the motion around it. Where a cut
+    leads into (or out of) a shot full of motion, it stands out less: then it still has
+    to be well above every change near it (in a fast pan they are all alike), and
+    almost nothing in the picture may line up with the frame before."""
+    v = d[j]
+    if v <= thresh:
+        return False
+    if v > 6.0 * np.median(d[max(0, j - 8):j + 9]):
+        return True
+    before, after = d[max(0, j - 8):j], d[j + 1:j + 9]
+    if min(len(before), len(after)) < 2 or v <= 1.5 * max(max(before), max(after)):
+        return False
+    s = same_shot(get(j), get(j + 1))
+    return s is not None and s < SAME_SHOT_BUSY
+
+
 def keep_real_cuts(frames, cuts, protect=(), log=print):
     """Drop cut candidates where the picture is still the same shot: enough of it
     lines up with the frame before (local flashes, explosions, recoil shake).

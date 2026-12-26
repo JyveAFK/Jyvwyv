@@ -4,9 +4,9 @@ Frames are read at the fit width (the resolution the encoder will see) straight
 from ffmpeg, a burst at a time, so a feature film only needs a few minutes of
 it decoded. For each burst it measures:
 
-  picture      flat-colour areas, colour count, soft shading, grain, fine detail,
-               brightness: animation (flat colour, ink lines) or photographic
-               (live action, 3D CG), and how many blobs the detail needs
+  picture      whether colour is flat right up to the edges, flat areas, colour
+               count, soft shading, grain, fine detail, brightness: drawn animation
+               or photographic (live action, 3D CG), and how many blobs the detail needs
   shake        the same tile-median measurement --stabilize uses: how far the
                frame wobbles around its smoothed camera path
   holds        the same comparison --holds drop uses: how often the drawing
@@ -129,6 +129,43 @@ def _picture_stats(f):
     return out
 
 
+def _drawn_edges(f):
+    """(share, density) of an (H, W, 3) uint8 frame: the share of its edges that have
+    nearly flat colour within 4-5 pixels, and edges per lit pixel. None where there are
+    too few edges to tell.
+
+    Drawings are filled shapes with crisp outlines, so the colour is flat right up to a
+    line, even in painted, softly lit animation. In photographs and CG there is texture,
+    shading or blur beside most edges. It needs a picture about 640 wide: smaller, and
+    the lines of a drawing run into each other."""
+    x = f.astype(np.float32) / 255.0
+    e = math.exp(-0.5 / 0.7 ** 2)                       # light blur (0.7 px), against grain
+    p = np.pad(x, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    p = (p[:-2] + p[2:]) * e + p[1:-1]
+    x = ((p[:, :-2] + p[:, 2:]) * e + p[:, 1:-1]) / (1 + 2 * e) ** 2
+    # how much the colour varies in each 3x3 block (the channel that varies most)
+    vary = np.sqrt(np.max([prep._box3(c * c) - prep._box3(c) ** 2 for c in np.moveaxis(x, -1, 0)], 0).clip(0))
+    g = x.mean(-1)
+    b = prep._box3(g)
+    gy, gx = np.zeros_like(b), np.zeros_like(b)
+    gy[1:-1] = b[2:] - b[:-2]
+    gx[:, 1:-1] = b[:, 2:] - b[:, :-2]
+    steep = np.sqrt(gx * gx + gy * gy)
+    q = np.pad(steep, 1)
+    H, W = g.shape
+    top = np.max([q[i:i + H, j:j + W] for i in range(3) for j in range(3)], 0)
+    lit = b > 0.12
+    ys, xs = np.nonzero((steep >= top) & (steep > 0.04) & lit)
+    if len(ys) < 50 or lit.mean() < 0.1:
+        return None
+    s = steep[ys, xs]
+    uy, ux = gy[ys, xs] / s, gx[ys, xs] / s
+    side = [vary[np.clip(np.rint(ys + d * uy), 0, H - 1).astype(int),
+                 np.clip(np.rint(xs + d * ux), 0, W - 1).astype(int)] for d in (-5, -4, 4, 5)]
+    flat = np.min(side, 0) < 0.10 * np.maximum(vary[ys, xs], 1e-3)
+    return float(flat.mean()), float(len(ys) / lit.sum())
+
+
 YUNET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "face_detection_yunet_2023mar.onnx")
 
 
@@ -239,11 +276,15 @@ class Measure:
         self._new_run()
 
     def feed(self, f, big=None, k=0, faces=None):
-        """f: fit-size frame; big: a larger copy for face detection; k: index in run."""
+        """f: fit-size frame; big: a larger copy for face detection and the look; k: index in run."""
         self.frames += 1
         g = prep._gray(f)
         if k % 6 == 0:
-            self.pic.append(_picture_stats(f))
+            p = _picture_stats(f)
+            drawn = _drawn_edges(big if big is not None else f)
+            if drawn is not None:
+                p["drawn"], p["edges"] = drawn
+            self.pic.append(p)
         if faces is not None and faces.ok and k % 12 == 0:
             self.faces.append(faces.largest(big if big is not None else f))
         # holds (as find_holds: compare with the last new drawing, lined up)
@@ -360,7 +401,7 @@ def summarize(measures):
     holds = [x for m in measures for x in m.holds]
     s = dict(frames=sum(m.frames for m in measures), pic_samples=len(pic))
     if pic:
-        for key in ("flat", "soft", "detail", "busy", "colours", "noise", "luma", "lit"):
+        for key in ("flat", "soft", "detail", "busy", "colours", "noise", "luma", "lit", "drawn", "edges"):
             v = [p[key] for p in pic if p.get(key) is not None]
             if v:
                 s[key] = float(np.median(v))
@@ -403,11 +444,16 @@ def summarize(measures):
 
 
 def animation_score(s):
-    """0..1: how much the picture looks like flat-colour animation rather than
-    photography (live action, 3D CG). From flat areas, soft shading, colour count
-    and grain."""
+    """0..1: how much the picture looks like drawn animation rather than photography
+    (live action, 3D CG). From whether the colour is flat right up to the edges
+    (_drawn_edges; on test clips drawn shots gave 0.47-0.85, live action up to 0.47).
+    A picture with few edges is out of focus or has little in it, so it counts for less.
+    With no edges to judge by: from flat areas, soft shading, colour count and grain."""
     if "flat" not in s:
         return 0.0
+    if "drawn" in s:
+        few = 0.1 * min(0.0, math.log(max(s["edges"], 1e-6) / 0.007))
+        return 1.0 / (1.0 + math.exp(-40.0 * (s["drawn"] + few - 0.467)))
     z = (4.0 * (s["flat"] - 0.35)                       # flat colour areas
          - 6.0 * (s["soft"] - 0.30)                     # smooth shading / texture
          - 0.8 * (math.log(max(s["colours"], 1)) - math.log(60))
@@ -455,9 +501,7 @@ class Scanner:
             j = r - 1
             cut = False
             if r >= 1:
-                v = d[j]
-                local = np.median(d[max(0, j - 8):j + 9])
-                cut = v > CUT_THRESH and v > 6.0 * local
+                cut = (r - 1) in recent and prep.is_cut_jump(d, j, CUT_THRESH, lambda i: recent[i])
             if r <= flash_until[0]:
                 return                           # inside a flash: no cut, not measured
             if r == flash_until[0] + 1:
@@ -565,8 +609,8 @@ def analyse(path, fit_width=320, per_scene=False, bursts=0, burst_s=3.0, use_fac
     if use_faces and (faces is None or not faces.ok):
         log("[analyse] OpenCV isn't installed, so faces aren't looked for and motion is measured "
             "more roughly (python -m pip install opencv-python)")
-    # a bigger copy of each frame for the face detector
-    BW = min(info["w"], max(W, 640)) if faces is not None and faces.ok else W
+    # a bigger copy of each frame for the face detector and the look
+    BW = min(info["w"], max(W, 640)) if cv2 is not None else W
     BH = max(1, round(info["h"] * BW / info["w"]))
 
     def frames_at(start, count):
@@ -701,11 +745,13 @@ def suggest(s, W, H, quality="good", kind="auto", scene_level=False):
     face = faces_matter(s)
     score = animation_score(s)
     if anim:
-        opts += [("--min-life", "0.03", "flat-colour animation: moving parts cross-fade over fewer frames "
+        opts += [("--min-life", "0.03", "drawn animation: moving parts cross-fade over fewer frames "
                                         "instead of smearing (default 0.05)"),
                  ("--error-floor", "0.01", "chases the small errors along ink lines (default 0.02)"),
                  ("--min-size", "0.5", "lets blobs get thin enough for ink lines (default 1.5)"),
-                 ("--ssim", "0.35", "weights edges and lines more than flat colour (default 0.2)")]
+                 ("--ssim", "0.35", "weights edges and lines more than flat colour (default 0.2)"),
+                 ("--big-shapes", None, "each new blob starts as large as the patch of colour it lands on: smaller "
+                                        "files, or a sharper picture, for drawn shapes")]
         if face:
             notes.append(f"faces on screen in {100 * s['faces_seen']:.0f}% of the sampled frames: the "
                          f"animation settings above already cover them")
@@ -778,13 +824,14 @@ def describe(s, kind="auto"):
     if kind != "auto":
         k = "animation (as told)" if kind == "animation" else "photographic (as told)"
     elif score >= 0.65:
-        k = "flat-colour animation"
+        k = "drawn animation"
     elif score >= 0.5:
-        k = "probably flat-colour animation"
+        k = "probably drawn animation"
     elif score > 0.35:
         k = "probably photographic (live action or 3D CG)"
     else:
         k = "photographic (live action or 3D CG)"
-    return (f"{k}: {100 * s['flat']:.0f}% flat colour, {100 * s['soft']:.0f}% soft shading, "
+    drawn = f"{100 * s['drawn']:.0f}% of edges border flat colour, " if "drawn" in s else ""
+    return (f"{k}: {drawn}{100 * s['flat']:.0f}% flat colour, {100 * s['soft']:.0f}% soft shading, "
             f"{s['colours']:.0f} colours make up 80% of the picture, grain {s['noise']:.3f} "
             f"(animation score {score:.2f})")
