@@ -2668,7 +2668,7 @@ def choose_crop_and_depth(a, folder_mode):
                     crop = tuple(int(v) for v in c)
                     log(f"[crop] using the crop in {jpath}: picture {crop[0]}x{crop[1]} at {crop[2]},{crop[3]}")
             if crop is None and video:
-                log("[crop] looking for black borders (ffmpeg cropdetect on 10 short stretches)")
+                log("[crop] looking for black borders in frames from all through the video")
                 crop = SIO.detect_crop(a.input, log=log)
                 log("[crop] no black borders found" if crop is None else
                     f"[crop] picture {crop[0]}x{crop[1]} at {crop[2]},{crop[3]}: the borders are left out of "

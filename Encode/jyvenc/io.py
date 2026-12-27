@@ -142,15 +142,71 @@ def pipe_frames(path, W, H, crop=None, start=0.0, count=0):
         p.wait()
 
 
-def detect_crop(path, log=print, samples=12):
-    """Black borders (letterbox/pillarbox) of a video: (w, h, x, y) in source
-    pixels of the picture inside them, or None if there are none.
+BAR_BLOCKS = 16           # each row (or column) is averaged in this many pieces
 
-    Frames are sampled from all through the video. A row or column at the edge
-    counts as border only if it's near-black *and* unchanging in every sample:
-    dark picture (a night scene) still varies across samples and from pixel to
-    pixel, while borders are flat and constant. (ffmpeg's cropdetect only checks
-    darkness, so dark scenes can lose real picture.)"""
+
+def _edge_blocks(f):
+    """Block means of every row and every column of an (H, W, 3) uint16 frame:
+    (H, BAR_BLOCKS, 3) and (W, BAR_BLOCKS, 3), 0..1. Averaging along the bar
+    evens out grain; keeping the pieces apart still shows a logo or a subtitle."""
+    out = []
+    for axis in (1, 0):
+        n = f.shape[axis]
+        k = min(BAR_BLOCKS, n)
+        cut = np.arange(k) * n // k
+        size = np.diff(np.append(cut, n)).astype(np.float32)
+        m = np.add.reduceat(f, cut, axis=axis, dtype=np.uint32).astype(np.float32) / 65535.0
+        out.append(m / size[None, :, None] if axis == 1 else (m / size[:, None, None]).transpose(1, 0, 2))
+    return out
+
+
+def _bar_depth(g):
+    """g: (samples, lines, blocks, 3), line 0 at the edge of the frame. How many
+    lines belong to a black bar at that edge (0 = no bar), and the bar's level."""
+    n = g.shape[1]
+    outer = g[:, :8]
+    level = np.median(outer, axis=(0, 1, 2))
+    if level.max() > 0.13:
+        return 0, level
+    # grain differs from line to line and evens out over a few of them, so a grainy
+    # bar gets more tolerance. What doesn't even out is dark picture, not a bar
+    grain = float((outer[:, 4:] - outer[:, :4]).std()) / math.sqrt(2)
+    if float((outer.mean(axis=1) - level).std()) > 0.003 + 0.35 * grain:
+        return 0, level
+    tol = float(np.clip(7.0 * grain, 0.02, 0.10))
+    off = np.abs(g - level).max(axis=3)                                   # (samples, lines, blocks)
+    lit = off.max(axis=(0, 2)) > tol
+    lit &= np.convolve(np.pad(lit, (0, 3)), np.ones(4), "valid") >= 3     # a single line can be grain
+    lit = np.flatnonzero(lit)
+    if len(lit) == 0 or lit[0] == 0:
+        return 0, level                                                   # black throughout, or no bar
+    d = int(lit[0])
+    # a bar ends in a clear step. Dark picture (a night sky, a vignette) brightens slowly
+    reach = max(16, round(0.01 * n))                                      # the widest smeared edge
+    seen = np.percentile(off, 98, axis=(0, 2))
+    near = seen[d - 1:d + reach + 4]
+    if len(near) < 5 or (near[4:] - near[:-4]).max() < max(0.04, 2.0 * tol):
+        return 0, level
+    # scaling and compression smear picture into the bar: go on to the step itself,
+    # and past a line that's still half dark
+    near = np.maximum(seen[d - 1:d + reach], tol)
+    d += int(np.argmax(near[1:] / near[:-1]))
+    while d + 1 < n and seen[d] < 0.6 * seen[d + 1]:
+        d += 1
+    return d, level
+
+
+def find_bars(path, log=print, samples=0):
+    """Black bars (letterbox / pillarbox) of a video: (crop, level). crop is
+    (w, h, x, y) in source pixels of the picture inside them, or None if there
+    are none; level is the bars' own colour (0..1), which isn't always pure black.
+
+    Frames are sampled from all through the video. A line at the edge counts as
+    bar only if it keeps the same near-black level along its whole length in
+    every sample, and only if the bar ends in a clear step: dark picture varies,
+    or brightens gradually. If the bars change size during the video, the
+    smallest ones count, so no picture is lost."""
+    from concurrent.futures import ThreadPoolExecutor
     import imageio.v2 as iio
     r = iio.get_reader(path, "ffmpeg")
     m = r.get_meta_data()
@@ -158,41 +214,37 @@ def detect_crop(path, log=print, samples=12):
     W, H = m.get("size", (0, 0))
     dur = float(m.get("duration", 0) or 0)
     if not W or not H:
-        return None
-    sw = min(W, 960)
-    sh = max(1, round(H * sw / W))
-    frames = []
-    for k in range(samples):
-        t = dur * (k + 0.5) / samples
-        got = [f.astype(np.float32).mean(-1) / 65535.0 for f in pipe_frames(path, sw, sh, start=t, count=3)]
-        frames += got[::2]
-        log(f"  [crop] sample {k + 1}/{samples} at {t:.1f}s")
-    if not frames:
-        return None
-    g = np.stack(frames)                                   # (n, sh, sw)
+        return None, None
+    samples = samples or int(np.clip(dur / 60.0, 16, 48))
 
-    rows = (g.max(axis=(0, 2)) <= 0.10) & (g.max(axis=(0, 2)) - g.min(axis=(0, 2)) <= 0.03)
-    cols = (g.max(axis=(0, 1)) <= 0.10) & (g.max(axis=(0, 1)) - g.min(axis=(0, 1)) <= 0.03)
-
-    def run(flags):
-        n = 0
-        while n < len(flags) and flags[n]:
-            n += 1
-        return n
-    top, bottom = run(rows), run(rows[::-1])
-    left, right = run(cols), run(cols[::-1])
-    k = W / sw
-    # into source pixels, rounded inwards (never keep a sliver of border)
-    x0 = int(math.ceil(left * k))
-    y0 = int(math.ceil(top * k))
-    x1 = int(math.floor(W - right * k))
-    y1 = int(math.floor(H - bottom * k))
+    def sample(k):
+        for f in pipe_frames(path, W, H, start=dur * (k + 0.5) / samples, count=1):
+            return _edge_blocks(f)
+        return None
+    got = []
+    with ThreadPoolExecutor(4) as ex:
+        for k, x in enumerate(ex.map(sample, range(samples))):
+            if x is not None:
+                got.append(x)
+            if (k + 1) % 8 == 0 or k + 1 == samples:
+                log(f"  [crop] sample {k + 1}/{samples}")
+    if not got:
+        return None, None
+    rows, cols = (np.stack([x[i] for x in got]) for i in (0, 1))
+    found = [_bar_depth(g) for g in (cols, rows, cols[:, ::-1], rows[:, ::-1])]
+    x0, y0, x1, y1 = (d for d, _ in found)
+    # even pixels, rounded inwards (never keep a sliver of bar)
     x0 += x0 & 1
     y0 += y0 & 1
-    w, h = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
+    w, h = (W - x1 - x0) // 2 * 2, (H - y1 - y0) // 2 * 2
     if w <= 0 or h <= 0 or (w >= W * 0.99 and h >= H * 0.99):
-        return None
-    return (w, h, x0, y0)
+        return None, None
+    return (w, h, x0, y0), np.mean([lv for d, lv in found if d], axis=0)
+
+
+def detect_crop(path, log=print, samples=0):
+    """The picture inside a video's black bars, (w, h, x, y), or None (see find_bars)."""
+    return find_bars(path, log, samples)[0]
 
 
 def parse_crop(text):
