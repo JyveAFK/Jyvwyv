@@ -2354,9 +2354,12 @@ class Encoder:
                 vals.append(psnr(float(((img - self.target(i)) ** 2).mean())))
         own = sum(vals) / len(vals)
         aim = min(max(own + self.a.rounding, ROUND_AIM[0]), ROUND_AIM[1])
+        # with --poses one drawing takes over from another at every hard start and end;
+        # otherwise only the scene cuts have to stay exact
+        cuts = None if self.poses_on else sorted({t - origin for scene in self.scene_index for t in scene})
         out = RND.round_blobs(rows, bounds, [self.frame_time(i) - origin for i in ids], self.W, self.H, aim,
                               period=self.period, parent=parent, groups=groups, max_window=self.a.max_window,
-                              batch=self.a.batch, log=log)
+                              batch=self.a.batch, log=log, cuts=cuts)
         return out[:3]
 
     def export_rows(self, rows, bounds):

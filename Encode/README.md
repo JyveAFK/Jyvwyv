@@ -717,6 +717,8 @@ these (`analyze.py` suggests the options when it sees the signs):
   has to save, as a share of the good the blob does in the frames it keeps:
   lower cuts more, `--smudges 0` turns it off. Looping clips and stills have no
   hard ends, so there it only deletes. Not used with `--holds area`.
+  Blobs that end early make room for new ones, so files of fast footage can grow:
+  lower `--max-prims` (about 15%) to keep the size.
 - **Not every big jump is a cut** (automatic, `--cut-same 0.16`). A jump only
   counts as a scene cut if almost none of the picture lines up with the frame
   before any more (each tile of the picture is lined up on its own, so recoil
