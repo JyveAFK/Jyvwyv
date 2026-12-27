@@ -9,8 +9,8 @@
 
 It measures the look (drawn animation, or photographic: live action and
 3D CG), shake, animation on twos/threes, faces (with OpenCV), how much and how
-fast things move, grain, darkness, detail and scene cuts, then prints what it
-found, a ready-to-paste encode.py command line, and why each option is there.
+fast things move, grain, darkness, detail, black bars and scene cuts, then prints
+what it found, a ready-to-paste encode.py command line, and why each option is there.
 These are suggestions from measurements: check the first encode, and override
 the look with --kind if it guessed wrong.
 
@@ -88,15 +88,29 @@ def print_reasons(opts, notes, indent="  "):
         print(f"{indent}note: {n}")
 
 
+def bar_sizes(info, crop):
+    w, h, x, y = crop
+    sides = [("top", y), ("bottom", info["h"] - y - h), ("left", x), ("right", info["w"] - x - w)]
+    return ", ".join(f"{n} px {side}" for side, n in sides if n)
+
+
 def found_lines(r, s, a):
     info = r["info"]
     W, H = r["fit"]
     print()
     print("What it found")
     src = f"{info['w']}x{info['h']} at {info['fps']:.3f} fps, {tc(info['duration'])} long"
-    fit = (f"fitted at {W}x{H}" + (f" (the source is only {info['w']} wide, so its own width)"
-                                   if info["w"] < a.fit_width else ""))
+    crop, lit = r["crop"], r["bars_lit"]
+    pw = crop[0] if crop else info["w"]
+    fit = (f"fitted at {W}x{H}" + (f" (the {'picture' if crop else 'source'} is only {pw} wide, so its own width)"
+                                   if pw < a.fit_width else ""))
     print(f"  source    {src}; {fit}")
+    if crop:
+        off = 100 * (1 - crop[0] * crop[1] / (info["w"] * info["h"]))
+        print(f"  bars      black, {bar_sizes(info, crop)}: {off:.0f}% of the frame, cropped off")
+    if lit:
+        print(f"            something shows in the bars in {lit} of the frames read, so "
+              + ("the crop was made smaller to keep it" if crop else "nothing is cropped"))
     seen = r["seen_seconds"]
     print(f"  measured  {seen:.0f} s of video" + (" (all of it)" if r["mode"] == "whole" else
                                                     f" in short bursts spread across it") +
@@ -151,6 +165,8 @@ def main():
     p.add_argument("--out", default="", help="the encode's output name (default: the video's name; a folder "
                    "for long videos or --per-scene)")
     p.add_argument("--bursts", type=int, default=0, help="how many bursts to sample (default: 12-40 by length)")
+    p.add_argument("--no-crop", action="store_true", help="don't look for black bars: measure and encode the "
+                   "whole frame")
     p.add_argument("--no-faces", action="store_true", help="don't look for faces")
     p.add_argument("--flashes", action="store_true", help="look for flashes (gunfire, explosions, lightning, "
                    "white frames: jumps that come back within a few frames) and suggest --flash N. Reads every "
@@ -192,7 +208,8 @@ def main():
     log(f"[analyse] {inp}" + (" (per scene)" if a.per_scene else ""))
     try:
         r = A.analyse(inp, a.fit_width, per_scene=a.per_scene, bursts=a.bursts, use_faces=not a.no_faces, log=log,
-                      flash_max=a.flash_max if a.flashes else 0, want_loop=a.loop)
+                      flash_max=a.flash_max if a.flashes else 0, want_loop=a.loop,
+                      find_crop=not a.no_crop)
     except ValueError as e:
         log(f"[error] {e}")
         sys.exit(1)
@@ -205,15 +222,6 @@ def main():
 
     # options for the whole video
     opts, notes, anim, face, score = A.suggest(s, W, H, a.quality, a.kind)
-    try:
-        from jyvenc import io as SIO
-        crop = SIO.detect_crop(inp, log=lambda m: None)
-    except Exception:
-        crop = None
-    if crop:
-        print(f"  borders   black bars around a {crop[0]}x{crop[1]} picture at {crop[2]},{crop[3]}")
-        opts.insert(0, ("--crop", "auto", f"black borders around a {crop[0]}x{crop[1]} picture: left out of "
-                                         f"fitting (no blobs spent on them) and drawn by the players"))
     flash_n = flash_report(r, info["fps"]) if a.flashes else 0
     if flash_n:
         n_fl = len(r["flashes"])
@@ -223,13 +231,18 @@ def main():
     iters, batch, _ = A.QUALITY[a.quality]
     prims, density = A.blob_budget(s, W, H, a.quality, face)
     spawn = max(200, int(round(prims / 16 / 50.0) * 50))
+    crop = r["crop"]
+    pw = crop[0] if crop else info["w"]
     base = [("--fit-width", str(a.fit_width), "the resolution the encoder fits at" +
-             (f" (the source is {info['w']} wide, so it's used as is)" if info["w"] < a.fit_width else "")),
+             (f" (the {'picture' if crop else 'source'} is {pw} wide, so it's used as is)" if pw < a.fit_width else "")),
             ("--max-prims", str(prims), f"{density:.2f} blobs per fit pixel ({W}x{H}), for how busy the picture "
                                         f"is (0.1 for simple, 0.2 for detailed)"),
             ("--spawn-count", str(spawn), "adds blobs in steps of about 1/16 of the budget"),
             ("--iters", str(iters), f"--quality {a.quality}"),
             ("--batch", str(batch), f"--quality {a.quality}")]
+    if crop:                          # in base, so every scene's command has it
+        base.insert(0, ("--crop", ":".join(map(str, crop)), "only the picture inside the black bars (width:height:x:y): "
+                                                           "no blobs spent on the bars, and the players draw them back"))
     long_video = info["duration"] > 60 or (r["cut_count"] * info["duration"] / max(r["seen_seconds"], 1e-6)) >= 3
     if a.loop:
         long_video = False
@@ -327,6 +340,7 @@ def main():
         json.dump(dict(format=1, source=os.path.abspath(inp), source_size=[info["w"], info["h"]],
                        fit_size=[W, H], fps=fps, duration=n_frames / fps, frames=n_frames, loop=False,
                        start=0.0, seconds=0.0, sample_fps=0.0, scenes=entries, written_by="analyze.py",
+                       **(dict(crop=list(crop)) if crop else {}),
                        **(dict(flash_frames=flash_n, flashes=[[f, f + m - 1] for f, m, _ in r["flashes"]])
                           if a.flashes else {})),
                   fh, indent=1)

@@ -201,6 +201,7 @@ you'll encode at (default 320), and measures:
 
 | Measured | How | Sets |
 |---|---|---|
+| Black bars | lines at the edges that stay the same near-black in frames from all through the video, and end in a clear step. Looked for first: everything below is measured on the picture inside them | `--crop W:H:X:Y` (see [Black bars](#black-bars-10-bit-sources-and-greyscale)) |
 | Look: drawn animation, or photographic (live action, 3D CG) | how many edges have flat colour right beside them, on the lit part of the picture, at up to 640 wide (drawings are filled shapes with crisp outlines, even over painted backgrounds). Where there are too few edges: flat areas, soft shading, colour count, grain | animation: `--min-life 0.03 --error-floor 0.01 --min-size 0.5 --ssim 0.35 --big-shapes` |
 | Faces | OpenCV's YuNet detector (finds drawn faces too) | photographic with faces: `--min-life 0.03 --smooth 0.005 --error-floor 0.01 --min-size 0.8 --ssim 0.3`, `--motion-boost 3` |
 | Shake | the same tile measurement as `--stabilize`; only counted where the background tiles agree | `--stabilize` above about 0.35 px from frame to frame |
@@ -368,14 +369,26 @@ is where stragglers live.
 
 ### Black bars, 10-bit sources and greyscale
 
-`--crop auto` finds letterbox or pillarbox bars (rows and columns that are black
-and never change across a dozen samples) and encodes only the picture inside
-them; the bars are stored as a size and offset, and the players draw them back
-in black, so no blobs are spent on them. `--crop W:H:X:Y` sets the crop by hand
-(in source pixels). In a scene folder the crop found on the first run is kept in
-`scenes.json` and reused by later `--only` runs, so every scene matches.
-`analyze.py` suggests `--crop auto` when it sees bars. Dark scenes are not
-mistaken for bars: a bar has to stay black through the whole clip.
+`--crop auto` finds letterbox or pillarbox bars and encodes only the picture
+inside them; the bars are stored as a size and offset, and the players draw them
+back in black, so no blobs are spent on them. `--crop W:H:X:Y` sets the crop by
+hand (in source pixels). In a scene folder the crop is kept in `scenes.json` and
+reused by later `--only` runs with `--crop auto`, so every scene matches.
+
+A bar is a run of rows or columns at the edge that keep the same near-black level
+in 16 to 48 frames spread over the video, and that ends in a clear step. So dark
+scenes and vignettes aren't taken for bars, while grainy or dark grey bars are
+found. Where scaling or compression smears the picture into the bar, the half-dark
+lines are cut off with it. If the bars change size during the video, the smallest
+ones count, and a logo or subtitle inside a bar is kept.
+
+`analyze.py` looks for bars first, measures only the picture inside them (so the
+blob budget doesn't count the bars), and puts the crop into every command it
+suggests, including `--per-scene` and `--script`. You can check it there and change
+it. It also watches the bars in every frame it reads: if the picture fills them
+for a moment, the crop is made smaller or dropped, and the report says so. A quick
+look at a long video only reads short bursts, so use `--per-scene` for a film that
+switches between bars and full frame. `--no-crop` leaves the bars in.
 
 `--read-16bit` decodes video at 16 bits per channel (for 10/12-bit sources:
 HEVC, ProRes, AV1) and fits the blobs to that, so smooth dark gradients and

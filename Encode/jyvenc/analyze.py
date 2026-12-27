@@ -17,6 +17,10 @@ it decoded. For each burst it measures:
                and how big they are
   cuts         the encoder's own scene-cut test
 
+Black bars are looked for first, and everything is measured on the picture
+inside them. The bars are watched while reading, in case the picture fills them
+somewhere.
+
 With per_scene, the whole video is read once (cuts need every frame) and the
 measurements are taken on stretches of every scene, so each scene gets its own
 settings.
@@ -63,8 +67,62 @@ def fit_size(src_w, src_h, fit_width):
     return fw, max(1, round(src_h * fw / src_w))
 
 
-def read_frames(path, w, h, start=0.0, count=0):
-    """Yield (h, w, 3) uint8 frames from ffmpeg, from `start` seconds."""
+class BarWatch:
+    """Checks that the bars being cropped off stay black in every frame read.
+    ffmpeg adds a small copy of the whole frame under each picture (`rows` high),
+    and picture showing in the bars there widens the crop."""
+
+    def __init__(self, info, crop, level):
+        self.w, self.h = info["w"], info["h"]
+        self.crop, self.level = crop, level * 255.0
+        self.rows = min(self.h, 270)
+        self.box = [crop[2], crop[3], crop[2] + crop[0], crop[3] + crop[1]]    # x0, y0, x1, y1
+        self.frames = 0             # frames with picture in the bars
+
+    def _lit(self, strip, axis):
+        """Lines of a bar (along `axis`) with something in them, as indices."""
+        n = strip.shape[1 - axis]
+        cut = np.arange(16) * n // 16
+        size = np.diff(np.append(cut, n)).reshape((-1, 1, 1) if axis else (1, -1, 1))
+        m = np.add.reduceat(strip, cut, axis=1 - axis, dtype=np.float32) / size
+        lit = (np.abs(m - self.level) > 0.08 * 255).any(axis=(1 - axis, 2))
+        return np.flatnonzero(lit[1:] & lit[:-1])            # two lines together: one alone can be grain
+
+    def look(self, small):
+        """small: the whole frame at (rows, any width)."""
+        gh, gw = small.shape[:2]
+        w, h, x, y = self.crop
+        hit = False
+        # the last few pixels before the picture don't count: compression smears it into the bar
+        for axis, size, lo, hi, full in ((0, gh, y, y + h, self.h), (1, gw, x, x + w, self.w)):
+            k = size / full
+            gap = max(1, math.ceil(10 * k))
+            a, b = int(lo * k) - gap, int(math.ceil(hi * k)) + gap
+            near = small[:max(a, 0)] if axis == 0 else small[:, :max(a, 0)]
+            far = small[b:] if axis == 0 else small[:, b:]
+            i = 1 - axis                                             # box index: x0 y0 x1 y1
+            if near.shape[axis] > 1:
+                lit = self._lit(near, axis)
+                if len(lit):
+                    hit = True
+                    self.box[i] = min(self.box[i], int(lit[0] / k) // 2 * 2)
+            if far.shape[axis] > 1:
+                lit = self._lit(far, axis)
+                if len(lit):
+                    hit = True
+                    self.box[i + 2] = max(self.box[i + 2], min(full, 2 * math.ceil((b + int(lit[-1]) + 2) / k / 2)))
+        self.frames += hit
+
+    def result(self):
+        """The crop that keeps everything seen, or None if that's the whole frame."""
+        x0, y0, x1, y1 = self.box
+        w, h = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
+        return None if w >= self.w * 0.99 and h >= self.h * 0.99 else (w, h, x0, y0)
+
+
+def read_frames(path, w, h, start=0.0, count=0, watch=None):
+    """Yield (h, w, 3) uint8 frames from ffmpeg, from `start` seconds. watch: a
+    BarWatch, to read only the picture inside its crop."""
     import imageio_ffmpeg
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin"]
     if start > 0:
@@ -72,15 +130,24 @@ def read_frames(path, w, h, start=0.0, count=0):
     cmd += ["-i", path]
     if count:
         cmd += ["-frames:v", str(count)]
-    cmd += ["-vf", f"scale={w}:{h}:flags=area", "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    vf, extra = f"scale={w}:{h}:flags=area", 0
+    if watch is not None:
+        extra = watch.rows
+        cw, ch, cx, cy = watch.crop
+        vf = (f"split[a][b];[a]crop={cw}:{ch}:{cx}:{cy},{vf},format=rgb24[p];"
+              f"[b]scale={w}:{extra}:flags=area,format=rgb24[q];[p][q]vstack")
+    cmd += ["-vf", vf, "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=w * h * 3 * 4)
-    n = w * h * 3
+    n = w * (h + extra) * 3
     try:
         while True:
             buf = p.stdout.read(n)
             if len(buf) < n:
                 break
-            yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+            f = np.frombuffer(buf, np.uint8).reshape(h + extra, w, 3)
+            if extra:
+                watch.look(f[h:])
+            yield f[:h]
     finally:
         p.stdout.close()
         p.kill()
@@ -597,24 +664,37 @@ def noise_threshold(sample):
 
 
 def analyse(path, fit_width=320, per_scene=False, bursts=0, burst_s=3.0, use_faces=True, log=print,
-            progress_every=10.0, flash_max=0, want_loop=False):
-    """Measure a video. Returns dict(info, fit, summary, scenes, cuts, ...)."""
+            progress_every=10.0, flash_max=0, want_loop=False, find_crop=True):
+    """Measure a video. Returns dict(info, fit, summary, scenes, cuts, ...).
+    find_crop: look for black bars, and measure only the picture inside them."""
     import time
     info = probe(path)
     if info["fps"] <= 0 or info["w"] <= 0:
         raise ValueError(f"{path}: can't read the video's size or frame rate")
-    W, H = fit_size(info["w"], info["h"], fit_width)
+    crop = watch = None
+    if find_crop:
+        try:
+            from . import io as SIO
+            log("[analyse] looking for black bars")
+            crop, level = SIO.find_bars(path, log=lambda m: None)
+        except ImportError as e:                       # io needs PyTorch; the rest of this doesn't
+            log(f"[analyse] can't look for black bars: {e}")
+    if crop:
+        watch = BarWatch(info, crop, level)
+        log(f"[analyse] black bars around a {crop[0]}x{crop[1]} picture: measuring only the picture")
+    pw, ph = crop[:2] if crop else (info["w"], info["h"])
+    W, H = fit_size(pw, ph, fit_width)
     fps, dur = info["fps"], info["duration"]
     faces = Faces() if use_faces else None
     if use_faces and (faces is None or not faces.ok):
         log("[analyse] OpenCV isn't installed, so faces aren't looked for and motion is measured "
             "more roughly (python -m pip install opencv-python)")
     # a bigger copy of each frame for the face detector and the look
-    BW = min(info["w"], max(W, 640)) if cv2 is not None else W
-    BH = max(1, round(info["h"] * BW / info["w"]))
+    BW = min(pw, max(W, 640)) if cv2 is not None else W
+    BH = max(1, round(ph * BW / pw))
 
     def frames_at(start, count):
-        for big in read_frames(path, BW, BH, start, count):
+        for big in read_frames(path, BW, BH, start, count, watch):
             if BW == W:
                 yield big, None
             else:
@@ -677,7 +757,13 @@ def analyse(path, fit_width=320, per_scene=False, bursts=0, burst_s=3.0, use_fac
             loops = (s_all.get("moving_p90", 0) >= 0.003 and jump < 0.6 * CUT_THRESH
                      and jump < max(0.01, 1.5 * s_all.get("step_big", 0.0)))
             s_all["loop_jump"] = jump
-    return dict(info=info, fit=(W, H), mode=mode, frames_read=frames_read, summary=s_all, thr=thr, loops=loops,
+    bars_lit = 0
+    if watch is not None and watch.frames:             # the picture fills the bars somewhere
+        bars_lit = watch.frames
+        crop = watch.result()
+        W, H = fit_size(*(crop[:2] if crop else (info["w"], info["h"])), fit_width)
+    return dict(info=info, crop=crop, bars_lit=bars_lit, fit=(W, H), mode=mode,
+                frames_read=frames_read, summary=s_all, thr=thr, loops=loops,
                 flashes=sc.flashes, cutaways=sc.cutaways, flash_max=flash_max, not_cuts=sc.not_cuts,
                 cut_count=sc.cut_count, seen_seconds=sc.seen_seconds, cuts=sc.cuts,
                 scenes=[dict(first=x["first"], summary=x["measure"].summary()) for x in sc.scenes],
