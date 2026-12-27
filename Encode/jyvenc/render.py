@@ -220,6 +220,38 @@ def blob_share(sl, width, height, max_window=256, eps=1e-6, chunk_pixels=4_000_0
     return share
 
 
+@torch.no_grad()
+def removal_cost(sl, target, width, height, max_window=256, eps=1e-6, chunk_pixels=4_000_000):
+    """How much worse the picture gets without each blob, one blob at a time.
+
+    Returns a (rows of sl, 2) tensor: the change in squared error and in absolute
+    error against `target` (H, W, 3), summed over pixels and channels. Below 0 the
+    picture is closer to the target without that blob. The figures only add up for
+    blobs whose footprints don't touch: take one away and its neighbours count more.
+    """
+    if _BACKEND == "warp":
+        from . import render_warp
+        return render_warp.removal_cost(sl, target, width, height, eps)
+    hw = height * width
+    img, total = _torch_render(sl, width, height, max_window, eps, chunk_pixels)
+    dump = lambda x: torch.cat([x, x.new_zeros(1, x.shape[1])])     # extra row for off-screen pixels
+    total = dump(total.reshape(-1, 1))
+    acc = dump(img.reshape(-1, 3)) * (total + eps)
+    tgt = dump(target.reshape(-1, 3))
+    err = dump(img.reshape(-1, 3)) - tgt
+    e2, e1 = (err ** 2).sum(1), err.abs().sum(1)
+    out = torch.zeros(sl["weight"].shape[0], 2, device=img.device)
+    for idx, flat, w, col in _chunks(sl, width, height, max_window, chunk_pixels // 4):
+        w = w.unsqueeze(-1)
+        rest = (total[flat] - w).clamp_min(0)
+        r = (acc[flat] - w * col[:, None, :]) / (rest + eps) * (rest * 1e4).clamp(0, 1)
+        r = r.clamp(0, 1) - tgt[flat]
+        inside = (flat < hw) & (w.squeeze(-1) > 0)
+        out.index_add_(0, idx, torch.stack([(((r ** 2).sum(-1) - e2[flat]) * inside).sum(1),
+                                            ((r.abs().sum(-1) - e1[flat]) * inside).sum(1)], 1))
+    return out
+
+
 def concat_slices(*slices):
     keys = slices[0].keys()
     return {k: torch.cat([s[k] for s in slices]) for k in keys}
