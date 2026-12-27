@@ -107,10 +107,14 @@ def _snap(v, step):
     return torch.round(v / step) * step
 
 
-def round_times(f, fine):
+def round_times(f, fine, cuts=None, gap=0.0):
     """Shorten start and end times that only mark where a blob has faded out (3 sigma
     from its peak), always outwards so nothing goes uncovered. Real cuts, and starts
-    with a fade-in, stay exact, and no time moves across a cut."""
+    with a fade-in, stay exact, and no time moves across a cut.
+
+    cuts: the only times that count as cuts, if they are known (None = every hard
+    start and end does). Other hard ends then lie halfway between two frames, gap
+    seconds apart, with nothing taking over there, so they may move within that gap."""
     f = f.clone()
     t0, st = f[:, F_T0], f[:, F_LOG_ST].exp()
     tol = 0.02 * st + 2e-4
@@ -124,7 +128,13 @@ def round_times(f, fine):
         a, b = torch.minimum(old, new) - 1e-4, torch.maximum(old, new) + 1e-4
         return torch.searchsorted(cuts, a) != torch.searchsorted(cuts, b, right=True)
 
-    cuts = torch.unique(torch.cat([f[:, 0][~soft_lo], f[:, 1][~soft_hi]]))
+    loose = torch.zeros_like(soft_hi)
+    if cuts is None:
+        cuts = torch.unique(torch.cat([f[:, 0][~soft_lo], f[:, 1][~soft_hi]]))
+    else:
+        cuts = torch.unique(torch.tensor(cuts, dtype=f.dtype, device=f.device))
+        if gap > 0:
+            loose = ~soft_hi & ((f[:, 1, None] - cuts[None]).abs() > 1e-3).all(1)
     ticks = _pow2((st * END_STEP * fine * SIO.TICKS).clamp(1, 4096))
     lo = torch.floor(f[:, 0] * SIO.TICKS / ticks) * ticks / SIO.TICKS
     ok = soft_lo & ~crosses(f[:, 0], lo, cuts)
@@ -134,10 +144,14 @@ def round_times(f, fine):
     hi = (start + torch.ceil((f[:, 1].double() - start) / step) * step).float()
     ok = soft_hi & ~crosses(f[:, 1], hi, cuts) & (hi > f[:, 0])
     f[:, 1] = torch.where(ok, hi, f[:, 1])
+    if bool(loose.any()):
+        coarse = 2.0 ** math.floor(math.log2(0.9 * gap))        # moves an end by under half the gap
+        hi = (start + torch.round((f[:, 1].double() - start) / coarse) * coarse).float()
+        f[:, 1] = torch.where(loose & (hi > f[:, 0]), hi, f[:, 1])
     return f
 
 
-def round_values(rows, bounds, groups, sens, gsens, error_db, fine=None, timed=True):
+def round_values(rows, bounds, groups, sens, gsens, error_db, fine=None, timed=True, cuts=None, gap=0.0):
     """Round blobs and group tracks so all the rounding together stays about
     error_db (PSNR) away from the unrounded picture. fine: per-blob factor (N,) on the
     step sizes, 1 = as measured, smaller = finer. Returns (rows, bounds, groups)."""
@@ -148,7 +162,7 @@ def round_values(rows, bounds, groups, sens, gsens, error_db, fine=None, timed=T
     share = 10.0 ** (-error_db / 10.0) / max(1, used)             # squared error each value may add
     fine = torch.ones(f.shape[0]) if fine is None else fine.detach().cpu().float()
     if timed:
-        f = round_times(f, fine)
+        f = round_times(f, fine, cuts, gap)
     out = f.clone()
     start = torch.round(f[:, 0].clamp(min=-10.0).double() * SIO.TICKS) / SIO.TICKS
     small = f[:, F_LOG_S].amin(1).exp()
@@ -212,16 +226,18 @@ def compare(old, new, times, width, height, period=0.0, parent=None, max_window=
 
 
 def round_blobs(rows, bounds, times, width, height, error_db, period=0.0, parent=None, groups=None,
-                max_window=256, batch=BATCH, passes=6, log=None):
+                max_window=256, batch=BATCH, passes=6, log=None, cuts=None):
     """Round everything so the picture stays about error_db (PSNR) from the unrounded
     one, with no blob's own area much worse than that.
 
-    times: the clip's frame times. Returns (rows, bounds, groups, PSNR against the
+    times: the clip's frame times. cuts: the times no blob may reach across, if they
+    are known (see round_times). Returns (rows, bounds, groups, PSNR against the
     unrounded picture)."""
     rows, bounds = rows.detach(), bounds.detach()
     groups = torch.zeros(0, M.GD, device=rows.device) if groups is None else groups.detach()
     if rows.shape[0] == 0:
         return rows, bounds, groups, 99.0
+    gap = min((b - a for a, b in zip(times, times[1:])), default=0.0)
     times = with_midpoints(times)
     batch = max(1, min(BATCH, batch))
     if log:
@@ -231,7 +247,8 @@ def round_blobs(rows, bounds, times, width, height, error_db, period=0.0, parent
     fine = torch.ones(rows.shape[0], device=rows.device)
     best, last = None, None
     for _ in range(passes):
-        new = round_values(rows, bounds, groups, sens, gsens, error_db, fine, timed=not period > 0)
+        new = round_values(rows, bounds, groups, sens, gsens, error_db, fine, timed=not period > 0,
+                           cuts=cuts, gap=gap)
         mse, local = compare((rows, bounds, groups), new, times, width, height, period, parent, max_window, batch)
         bad = (local > LOCAL * limit) & (fine > FINEST)
         n_bad = int(bad.sum())
