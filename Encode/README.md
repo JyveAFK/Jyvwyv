@@ -706,6 +706,17 @@ these (`analyze.py` suggests the options when it sees the signs):
   went and how many were kept as real motion; the whole removal is undone if the
   window loses more than 0.02 dB. Lower the value (`--wisps 0.15`) to check
   shorter trips, `--wisps 0` to turn it off.
+- **Smudges** (automatic, `--smudges 0.1`). Most smudges are blobs that draw
+  something and then linger after it has moved on, such as a soft dark spot left
+  on a plain road. Each blob is checked against the source, frame by frame: is
+  the picture closer to it with the blob or without? A blob keeps the run of
+  frames where it helps most and is cut off outside it, halfway between two
+  source frames; one that helps nowhere is deleted. This runs twice per window:
+  when blobs stop being added, so the rest of the fit can close up behind them,
+  and at the end. The `[smudges]` lines say how many. The value is how much a cut
+  has to save, as a share of the good the blob does in the frames it keeps:
+  lower cuts more, `--smudges 0` turns it off. Looping clips and stills have no
+  hard ends, so there it only deletes. Not used with `--holds area`.
 - **Not every big jump is a cut** (automatic, `--cut-same 0.16`). A jump only
   counts as a scene cut if almost none of the picture lines up with the frame
   before any more (each tile of the picture is lined up on its own, so recoil
@@ -817,6 +828,7 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
 | Shaky footage, animation on twos | `--stabilize`, `--stabilize-smooth`; `--holds drop`, `--hold-change`, `--hold-area` |
 | Twos over a moving background, muzzle flashes, recoil | `--holds area`, `--transients`, `--cut-same` |
 | Stable flat areas | `--colour-anchor`, `--colour-margin`, `--min-coverage`, `--coverage-weight` (on by default) |
+| Stray smudges and wisps | on by default: `--smudges`, `--wisps`, `--travel` |
 | Scene cuts | `--cut-thresh` |
 | Flashes, gunfire, lightning | `--flash N`, `--flash-grid` (find N with `analyze.py --flashes`) |
 | Dark scenes | `--dark-boost` |
@@ -869,10 +881,13 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
    track. Moving blobs can join an existing group they move with; a member whose
    own motion grows past `--group-leave` leaves, and can form or join another
    group later. A camera pan or a moving object can then be carried by one track.
-8. **Early stop:** once blobs stop being added and the window is at full
+8. **Smudges:** when blobs stop being added, and again at the end of the window,
+   blobs are cut off where they make the picture worse (`--smudges`, see
+   [Fast action](#fast-action-muzzle-flashes-recoil-characters-on-twos-over-moving-backgrounds)).
+9. **Early stop:** once blobs stop being added and the window is at full
    resolution, it ends when the loss improves by less than `--min-improve` over
    `--patience` iterations, or when it reaches `--target-psnr`.
-9. Blobs still alive at the end of a window carry into the next. Several rules
+10. Blobs still alive at the end of a window carry into the next. Several rules
    stop a later window from damaging time that's already been encoded:
    - blobs created in a window reach back only as far as the previous window, and
      fade in over `--fade` seconds at that edge instead of extrapolating
@@ -880,13 +895,14 @@ source's shape (for example 300 wide at 2.4:1 is 300x125).
      earlier windows (all the time the carried blobs show in), so carried blobs
      keep matching what was encoded
    - blobs already visible in encoded time are never pruned, merged, split,
-     regrouped or given another motion by the clean-up afterwards (they still train)
+     regrouped or given another motion by the clean-up afterwards (they still train);
+     the smudge check does cut them, judged over all the time they show in
    - a group track used by finished blobs is locked; its carried members continue
      with their own motion
 
    A window reported as `damaged by later windows` means raise `--replay`.
    Nothing crosses a hard scene cut.
-10. When saving, negligible motion and rate values are rounded to exact zero
+11. When saving, negligible motion and rate values are rounded to exact zero
     (`--no-snap` to keep them), and the file is compressed.
 
 ---
@@ -969,6 +985,8 @@ the full file. Looping files stay looping.
   often with a low `--error-floor`. The encoder warns about the budget in its
   `[plan]` line. Use a smaller `--max-prims` (or a larger `--fit-width`), and keep
   the stabilising terms on (`--colour-anchor`, `--min-coverage`).
+- **Soft smudges on plain areas:** lower `--smudges` (0.03). If they sit along black
+  bars, cut the bars off with `--crop auto`.
 - **Colours or flat areas wrong on an NVIDIA GPU only:** check the
   `[setup] warp renderer self-test` line says `ok`. If it does, run
   `python tools/compare_devices.py <same input, output and options as encode.py> --iters 2000 --log compare.txt`.

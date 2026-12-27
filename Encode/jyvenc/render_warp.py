@@ -86,6 +86,38 @@ if AVAILABLE:
                                                  -dq * (2.0 * c[1] * dx + 2.0 * c[2] * dy)))
                 wp.atomic_add(g_conic, j, wp.vec3(dq * dx * dx, dq * 2.0 * dx * dy, dq * dy * dy))
 
+    @wp.kernel
+    def _removal(mean: wp.array(dtype=wp.vec2), conic: wp.array(dtype=wp.vec3),
+                 color: wp.array(dtype=wp.vec3), weight: wp.array(dtype=wp.float32),
+                 offsets: wp.array(dtype=wp.int32), lists: wp.array(dtype=wp.int32),
+                 width: int, tiles_x: int, eps: float, acc: wp.array(dtype=wp.vec4),
+                 target: wp.array(dtype=wp.vec3), out: wp.array(dtype=wp.vec2)):
+        p = wp.tid()
+        x = p % width
+        y = p // width
+        tile = (y // 16) * tiles_x + x // 16
+        px = float(x) + 0.5
+        py = float(y) + 0.5
+        a = acc[p]
+        rgb = wp.vec3(a[0], a[1], a[2])
+        e = rgb * (wp.clamp(a[3] * 1.0e4, 0.0, 1.0) / (a[3] + eps)) - target[p]
+        e2 = wp.dot(e, e)
+        e1 = wp.abs(e[0]) + wp.abs(e[1]) + wp.abs(e[2])
+        for k in range(offsets[tile], offsets[tile + 1]):
+            j = lists[k]
+            m = mean[j]
+            c = conic[j]
+            dx = px - m[0]
+            dy = py - m[1]
+            q = c[0] * dx * dx + 2.0 * c[1] * dx * dy + c[2] * dy * dy
+            if q < 9.0:
+                g = weight[j] * wp.exp(-0.5 * q)
+                rest = wp.max(a[3] - g, 0.0)           # what the pixel looks like without blob j
+                r = (rgb - color[j] * g) * (wp.clamp(rest * 1.0e4, 0.0, 1.0) / (rest + eps))
+                r = wp.vec3(wp.clamp(r[0], 0.0, 1.0), wp.clamp(r[1], 0.0, 1.0), wp.clamp(r[2], 0.0, 1.0)) - target[p]
+                wp.atomic_add(out, j, wp.vec2(wp.dot(r, r) - e2,
+                                              wp.abs(r[0]) + wp.abs(r[1]) + wp.abs(r[2]) - e1))
+
 
 def _launch_args(t):
     """Device and stream for a launch on tensor t's device.
@@ -212,3 +244,31 @@ def render_frames(sl, intFrameArray, intFrames, width, height, eps=1e-6):
     rgb = acc[..., :3] / (acc[..., 3:4] + eps)
     rgb = rgb * (acc[..., 3:4] * 1e4).clamp(0, 1)
     return rgb, acc[..., 3]
+
+
+def removal_cost(sl, target, width, height, eps=1e-6):
+    """Fast version of render.removal_cost()."""
+    from .render import conic
+    dev = sl["mean"].device
+    out = torch.zeros(sl["weight"].shape[0], 2, device=dev)
+    alive = (sl["weight"] > 1e-4).nonzero().squeeze(1)
+    if alive.numel() == 0:
+        return out
+    mean = (sl["mean"][alive] * width).contiguous().float()
+    scale = sl["scale"][alive] * width
+    theta = sl["theta"][alive]
+    conic3 = torch.stack(conic(scale, theta), 1).contiguous().float()
+    color = sl["color"][alive].contiguous().float()
+    weight = sl["weight"][alive].contiguous().float()
+    offsets, lists, tiles_x = _bin(mean, scale, theta, width, height)
+    acc = _Splat.apply(mean, conic3, color, weight, offsets, lists, width, height, tiles_x, height)
+    part = torch.zeros(alive.numel(), 2, device=dev)
+    wp.launch(_removal, dim=height * width, **_launch_args(mean), inputs=[
+        wp.from_torch(mean, dtype=wp.vec2), wp.from_torch(conic3, dtype=wp.vec3),
+        wp.from_torch(color, dtype=wp.vec3), wp.from_torch(weight),
+        wp.from_torch(offsets), wp.from_torch(lists), width, tiles_x, eps,
+        wp.from_torch(acc.contiguous(), dtype=wp.vec4),
+        wp.from_torch(target.reshape(-1, 3).contiguous().float(), dtype=wp.vec3),
+        wp.from_torch(part, dtype=wp.vec2)])
+    out[alive] = part
+    return out

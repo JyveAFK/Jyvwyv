@@ -1567,6 +1567,9 @@ class Encoder:
         loss_hist, mse_hist = [], []
         full_losses = []             # loss history at full resolution, for early stopping
         stop_reason = ""
+        seen = sorted(set(replay_ids) | set(train_ids))
+        # smudges go once blobs stop being added, so the rest of the fit can close up behind them
+        mid_clean = int(iters * a.densify_until)
         it = 0
         for it in range(1, iters + 1):
             lv = level_at(it)
@@ -1604,6 +1607,8 @@ class Encoder:
                 pw, pc = self.prune(frame_ids)
                 if pw + pc:
                     log(f"  [cleanup] -{pw + pc} pruned ({pc} low contribution) -> {self.P.n} blobs")
+            if it == mid_clean and self.level == 0 and a.smudges > 0:
+                self.clean_smudges(si, nseg, seen)
             if a.groups and not self.still and it in self.group_pass_iters(iters):
                 self.group_pass(frame_ids, scene)
 
@@ -1775,6 +1780,9 @@ class Encoder:
             log(f"[camera] measuring camera motion over {sum(len(sg[2]) for sg in segs)} frames"
                 + (" (for --poses)" if self.poses_on else " (for the wisp check; --wisps 0 turns it off)"))
             self.measure_camera(segs)
+        if a.smudges > 0 and a.holds == "area" and not self.poses_on and not self.still:
+            log("[smudges] not used with --holds area: blobs there are meant to leave the held drawings")
+            a.smudges = 0.0
         self.iters_total = max(1, len(segs) * a.iters)
         self.iters_done = 0
         self.frozen_view = (self.P.frozen, self.P.frozen_bounds, self.P.frozen_parent)
@@ -1826,6 +1834,8 @@ class Encoder:
                 self.settle_lone(si, len(segs), ids)
             if a.wisps > 0 and not self.still and self.cam is not None:
                 self.remove_wisps(si, len(segs), ids)
+            if a.smudges > 0:
+                self.clean_smudges(si, len(segs), sorted(set(replay) | set(train)))
             self.seg_fit_psnr.append(self.measure(ids))
             log(f"  [quality] window {si + 1}/{len(segs)}: {self.seg_fit_psnr[-1]:.2f} dB after fitting")
             release_vram(self.dev)     # cached blocks sized for this window rarely fit the next
@@ -1852,6 +1862,7 @@ class Encoder:
             + (f"; --transients: {self.stats.get('brief', 0)} brief blobs, {self.stats.get('strong', 0)} strong"
                if self.a.transients else "")
             + (f"; {self.stats.get('wisps', 0)} wisps removed" if self.a.wisps > 0 and self.cam is not None else "")
+            + (f"; {self.stats.get('smudges', 0)} smudges cleaned" if self.a.smudges > 0 else "")
             + (f"; --poses: {self.stats.get('posed', 0)} blobs held between two cuts, "
                f"{self.stats.get('cut_one', 0)} cut on one side, {self.stats.get('tracked', 0)} tracked "
                f"as smooth motion" if self.poses_on else ""))
@@ -2098,6 +2109,97 @@ class Encoder:
             f"{100 * a.wisps:.0f}% of the frame against the picture's motion ({n_between} of them only showed "
             f"between source frames); {lone.numel() - n_go} are real motion and stay "
             f"({before:.2f} -> {after:.2f} dB at the source frames)")
+
+    @torch.no_grad()
+    def clean_smudges(self, si, nseg, ids, rounds=6):
+        """Get rid of smudges: blobs that leave the picture further from the source
+        than it would be without them. Most draw something and then linger after it
+        has moved on (a soft dark spot left on a plain area), so each blob keeps the
+        run of frames where it helps most and is cut off outside it; one that helps
+        nowhere is deleted.
+
+        `ids` are the source frames to judge by, in order; they must cover all the
+        time already encoded that the blobs show in. Each blob is tried alone, and
+        only blobs that change nothing in the same place go in the same round, so
+        what's measured is what happens; then the rest are tried again, as many are
+        only bad next to one that has now gone. A cut is worth it if it saves more
+        than --smudges of the good the blob does where it stays."""
+        P, dev, n_f = self.P, self.dev, len(ids)
+        if P.n == 0 or n_f == 0:
+            return
+        times = torch.tensor([self.frame_time(i) for i in ids], device=dev)
+        between = 0.5 * (times[1:] + times[:-1])            # cuts fall halfway between two source frames
+        frame = torch.arange(n_f, device=dev)
+        whole = self.period > 0 or n_f < 2                  # a loop has no hard ends: keep or delete
+        n_cut = n_gone = 0
+        start = saved = first = 0.0
+        for rnd in range(rounds):
+            cost = torch.zeros(P.n, n_f, 2, device=dev)     # > 0: the picture needs the blob there
+            spots = []                                      # each frame's blob centres, reach and presence
+            for k, i in enumerate(ids):
+                t = self.frame_time(i)
+                sl = self.slice(P.raw, P.bounds, t, P.parent)
+                spots.append((sl["mean"], sl["scale"].max(1).values * R.CUTOFF, sl["weight"] > 1e-4))
+                if self.frozen_view[0].shape[0]:
+                    fz = self.frozen_view
+                    sl = R.concat_slices(sl, self.slice(fz[0], fz[1], t, fz[2]))
+                tgt = self.target(i)
+                cost[:, k] = R.removal_cost(sl, tgt, self.W, self.H, max_window=self.a.max_window)[:P.n]
+                if rnd == 0:
+                    img, _ = R.render(sl, self.W, self.H, max_window=self.a.max_window)
+                    start += float(((img - tgt) ** 2).sum())
+            if whole:
+                good = cost[..., 0].sum(1).clamp_min(0)
+                lo = torch.zeros(P.n, dtype=torch.long, device=dev)
+                hi = torch.where(good > 0, n_f - 1, -1)
+            else:
+                lo, hi, good = best_run(cost[..., 0])
+            drop = (frame[None] < lo[:, None]) | (frame[None] > hi[:, None])
+            gain = -(cost * drop[..., None]).sum(1)
+            # squared and absolute error must agree: one alone also flags blobs that keep an edge sharp
+            idx = ((gain > 0).all(1) & (gain[:, 0] > self.a.smudges * good)
+                   & (gain[:, 0] > 1e-6 * start)).nonzero().squeeze(1)
+            if idx.numel() == 0:
+                break
+            idx = idx[gain[idx, 0].argsort(descending=True)][:4000]     # the worst first
+            touch = torch.zeros(idx.numel(), idx.numel(), dtype=torch.bool, device=dev)
+            for k, (mean, reach, on) in enumerate(spots):
+                m, d, o = mean[idx], reach[idx], on[idx] & drop[idx, k]
+                touch |= (torch.cdist(m, m) < d[:, None] + d[None] + 2 / self.W) & o[:, None] & o[None]
+            touch = touch.cpu().numpy()
+            blocked = np.zeros(idx.numel(), dtype=bool)
+            take = []
+            for k in range(idx.numel()):
+                if not blocked[k]:
+                    take.append(k)
+                    blocked |= touch[k]
+            go = idx[torch.tensor(take, device=dev)]
+            got = float(gain[go, 0].sum())
+            saved += got
+            gone = hi[go] < 0
+            cut, c_lo, c_hi = go[~gone], lo[go][~gone], hi[go][~gone]
+            if cut.numel() and not whole:
+                b = P.bounds[cut]
+                t_lo = between[(c_lo - 1).clamp_min(0)]
+                t_hi = between[c_hi.clamp(max=n_f - 2)]
+                late = (c_lo > 0) & (t_lo > b[:, 0])
+                early = (c_hi < n_f - 1) & (t_hi < b[:, 1])
+                b[:, 0] = torch.where(late, t_lo, b[:, 0])
+                b[:, 2] = torch.where(late, torch.zeros_like(t_lo), b[:, 2])
+                b[:, 1] = torch.where(early, t_hi, b[:, 1])
+                P.bounds[cut] = b
+                n_cut += cut.numel()
+            if bool(gone.any()):
+                keep = torch.ones(P.n, dtype=torch.bool, device=dev)
+                keep[go[gone]] = False
+                P.keep(keep)
+                n_gone += int(gone.sum())
+            first = first or got
+            if got < 0.05 * first:                          # what's left hardly shows
+                break
+        self.stats["smudges"] = self.stats.get("smudges", 0) + n_cut + n_gone
+        log(f"  [smudges] window {si + 1}/{nseg}: {n_cut} blobs cut short where they made the picture worse, "
+            f"{n_gone} deleted ({100 * saved / max(start, 1e-9):.1f}% of the squared error at the source frames)")
 
     @torch.no_grad()
     def measure(self, ids, max_frames=12):
@@ -2591,6 +2693,10 @@ def build_parser():
     g.add_argument("--wisps", type=float, default=0.25, help="remove wisps after each window: lone blobs that cross "
                    "more than this share of the frame width while visible, against the camera's motion, with no "
                    "neighbour moving alike and nothing in the source frames that needs them. 0 = off")
+    g.add_argument("--smudges", type=float, default=0.1, help="end blobs where they start making the picture worse "
+                   "(a soft spot that lingers after what it drew has moved on), and delete those that never help. "
+                   "The value is how much a cut has to save, as a share of the good the blob does in the frames it "
+                   "keeps; lower cuts more. 0 = off")
     g.add_argument("--poses", action="store_true", help="animation: draw each held drawing as it is and "
                    "switch to the next with a clean cut instead of a cross-fade. Each new blob follows its spot "
                    "along the camera's motion (pans are measured first) and starts/ends exactly where the drawing "
@@ -2871,6 +2977,26 @@ def lone_fast_blobs(rows, bounds, parent, groups, W, fps, travel_px=12.0):
         alike = torch.cdist(vel[chunk], vel) * W < (0.3 * speed[chunk] + 20)[:, None]
         lone += int((~(near & alike).any(1)).sum())
     return lone, int(fast.numel())
+
+
+def best_run(good):
+    """For each row of (N, F) figures, the run of neighbouring columns with the
+    largest sum. Returns (first column, last column, sum); last is -1 where no
+    column is above 0."""
+    n = good.shape[0]
+    run = torch.zeros(n, device=good.device)
+    best = torch.zeros_like(run)
+    run_lo = torch.zeros(n, dtype=torch.long, device=good.device)
+    lo, hi = torch.zeros_like(run_lo), torch.full_like(run_lo, -1)
+    for f in range(good.shape[1]):
+        fresh = run <= 0
+        run_lo = torch.where(fresh, f, run_lo)
+        run = torch.where(fresh, good[:, f], run + good[:, f])
+        better = run > best
+        best = torch.where(better, run, best)
+        lo = torch.where(better, run_lo, lo)
+        hi = torch.where(better, f, hi)
+    return lo, hi, best
 
 
 def report(a, enc, fr, dev, path):
