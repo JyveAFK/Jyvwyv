@@ -55,6 +55,22 @@ The parts are plain binary `.jyvw` files; `--base64` writes them as text
 instead (`.jyvw.txt`), which only matters for hosts that serve nothing but text.
 The player reads both.
 
+## Sound
+
+- A single `clip.jyvw` plays with `clip.ogg` if there is one beside it on the server. To play from
+  disk, choose or drop both files together, or drop the `.ogg` on a clip that is playing.
+- A `manifest.json` or `.jyvwlist` names its sound file (`"sound": "film.ogg"`), one for the whole film.
+  A list without that line plays the `.ogg` with its own name, if there is one.
+
+`encode.py`, `sound.py`, `stream.py` and `lowdetail.py` in `../Encode` write all of this.
+
+The picture follows the sound. Between 0.8x and 1.2x the sound follows the speed and keeps its pitch;
+outside that it is silent. **M** mutes. Browsers don't allow sound before the first click on a page, so until
+then the picture plays without it. Safari plays Ogg from version 18.4.
+
+Servers that support range requests (nearly all do) let the browser fetch the sound as it plays. With
+one that doesn't, such as `python -m http.server`, the page fetches the whole sound file first.
+
 ## Low-detail versions
 
 `Encode/lowdetail.py` makes smaller versions of a file, or of every scene in an encode

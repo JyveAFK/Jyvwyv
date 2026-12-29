@@ -20,7 +20,7 @@ const BINS := 600                  ## steps in the timeline's graph
 
 var path := ""
 var error := ""
-var scenes: Array = []             ## [{label, path, versions, start, length, half, count}]
+var scenes: Array = []             ## [{label, path, versions, start, length, half, count, sound_start}]
 var duration := 0.0
 var level := 100                   ## version to play, see JyvwFile.pick_version
 var colour := "mixed"
@@ -56,7 +56,8 @@ static func open(dir: String, entries: Array) -> JyvwFilm:
 			push_warning("[jyvw] skipped %s: %s" % [e.label, h.error])
 			continue
 		film.scenes.append({"label": e.label, "path": e.path, "versions": versions, "start": t,
-			"length": h.duration, "half": 0.5 / maxf(h.fps, 1e-6) if h.duration > 0.0 else 0.0, "count": h.count})
+			"length": h.duration, "half": 0.5 / maxf(h.fps, 1e-6) if h.duration > 0.0 else 0.0, "count": h.count,
+			"sound_start": e.get("sound_start", t)})
 		t += h.duration
 		blobs += h.count
 	film.duration = t
