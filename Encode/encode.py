@@ -1743,6 +1743,10 @@ class Encoder:
                     f"({e['start']:.2f}-{e['start'] + e['length']:.2f}s)"
                     + ("" if e["index"] in want else ("  - done" if self.folder.done(e["index"]) else "  - skipped")))
             segs = [sg for sg in segs if self.scene_index[(sg[0], sg[1])] in want]
+            if not segs:
+                log("[plan] no scenes left to encode")
+                self.segs = segs
+                return
         if a.denoise > 0 and not self.still:
             log(f"[denoise] temporal denoise, strength {a.denoise}, "
                 f"threshold {a.denoise_thresh if a.denoise_thresh > 0 else 'auto'}")
@@ -2812,6 +2816,61 @@ def choose_crop_and_depth(a, folder_mode):
     return crop, deep
 
 
+def finished_scenes(a, scenes=None):
+    """--resume: numbers of the scenes the output folder already holds. With `scenes`
+    (another cut list), only if the folder's cut points are the same."""
+    own = os.path.join(a.output, "scenes.json")
+    if not os.path.exists(own):
+        return set()
+    with open(own, encoding="utf-8") as fh:
+        mine = json.load(fh).get("scenes") or []
+
+    def cuts(entries):
+        return [(e["first_frame"], e["last_frame"]) for e in entries]
+    if scenes is not None and cuts(scenes) != cuts(mine):
+        return set()
+    return {e["index"] for e in mine if e.get("file") and os.path.exists(os.path.join(a.output, e["file"]))}
+
+
+def nothing_to_resume(a):
+    """--resume with every wanted scene already encoded: say so, join the film if that
+    is still to do, and return True. Runs before the GPU or the video is touched, so a
+    batch file passes its finished scenes quickly."""
+    own = os.path.join(a.output, "scenes.json")
+    if not a.resume or not os.path.exists(own):
+        return False
+    with open(own, encoding="utf-8") as fh:
+        info = json.load(fh)
+    scenes = info.get("scenes") or []
+    if (bool(info.get("loop")) != bool(a.loop)
+            or any(abs((info.get(k) or 0) - getattr(a, k)) > 1e-6 for k in ("start", "seconds", "sample_fps"))):
+        return False                # another part of the video: let the full run compare the cuts
+    cut_list = scenes
+    if a.scenes:
+        if not os.path.exists(a.scenes):
+            return False
+        with open(a.scenes, encoding="utf-8") as fh:
+            cut_list = json.load(fh).get("scenes") or []
+    want = set(range(1, len(scenes) + 1))
+    if a.only:
+        from jyvenc.assemble import parse_numbers
+        want &= parse_numbers(a.only)
+    if not want or want - finished_scenes(a, cut_list):
+        return False
+    log(f"[resume] scene(s) {', '.join(map(str, sorted(want)))} already encoded, nothing to do "
+        f"(leave out --resume to encode again)")
+    folder = SceneFolder(a.output, a, None)
+    folder.info = info
+    if all(folder.done(e["index"]) for e in scenes):
+        # a one-scene run joins the film only if that is missing or out of date, so a
+        # finished batch doesn't join it again for every scene
+        final = folder.final_path()
+        newest = max(os.path.getmtime(os.path.join(a.output, e["file"])) for e in scenes)
+        if not a.only or not os.path.exists(final) or os.path.getmtime(final) < newest:
+            folder.finalize()
+    return True
+
+
 def plan_partial(a):
     """--only into a scene folder, with the cut points known (--scenes, or the
     folder's scenes.json): which frames to load, so a run reads just its scenes.
@@ -2833,12 +2892,8 @@ def plan_partial(a):
     from jyvenc.assemble import parse_numbers
     numbers = sorted(parse_numbers(a.only) & set(range(1, len(sc) + 1)))
     if a.resume:
-        own = os.path.join(a.output, "scenes.json")
-        if os.path.exists(own):
-            with open(own, encoding="utf-8") as fh:
-                mine = json.load(fh).get("scenes", [])
-            done = {e["index"] for e in mine if e.get("file") and os.path.exists(os.path.join(a.output, e["file"]))}
-            numbers = [k for k in numbers if k not in done] or numbers[:1]
+        done = finished_scenes(a, sc)
+        numbers = [k for k in numbers if k not in done] or numbers[:1]
     if not numbers:
         return None
     ranges, local_cuts, ends, fl_local = [], [], [], []
@@ -2879,6 +2934,8 @@ def main():
         if a.only or a.resume:
             p.error("--only and --resume need folder output (give a folder name instead of a .jyvw file)")
         logfile.start(a.log)
+    if folder_mode and nothing_to_resume(a):
+        return
 
     random.seed(a.seed)
     torch.manual_seed(a.seed)
