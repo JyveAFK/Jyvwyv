@@ -46,7 +46,8 @@ another, with one timeline:
 - an **encode.py scene folder** (has `scenes.json`): the encoded scenes in scene order;
   scenes not encoded yet are skipped (the console lists them)
 - a **stream.py folder** (has `manifest.json`): the parts at their manifest times
-- any other folder: every `.jyvw` in it, sorted by name (`clip2` before `clip10`)
+- any other folder: every `.jyvw` in it, sorted by name (`clip2` before `clip10`), leaving out
+  low-detail versions (`clip_low25.jyvw`, made by `lowdetail.py`)
 
 Each file keeps to its own time slot, exactly as `assemble.py` joins them, so the joins
 are clean cuts and the result looks the same as playing the assembled file. Loading
@@ -113,6 +114,8 @@ Press **D**, or set `debug_enabled` on the player, to open the debug panel.
 | View: Dominant blob | each pixel coloured by the blob with the most weight there |
 | View: Life stage | green = fading in, white = at peak, red = fading out |
 | View: Groups | each pixel coloured by the group track its dominant blob follows; grey = blobs moving on their own |
+| View: Colour bits | how many bits the colour of the dominant blob takes in the file: orange = 4, green = 8, blue = 16, pink = 32 |
+| Show | all blobs, or only those with 4, 8, 16 or 32-bit colours (with how many there are). The rest turn black, so the brightness shows how much of the picture the shown ones decide |
 | Outlines | ellipse at 1, 2 or 3 sigma, in white, blob colour, a unique colour per blob, or its group's colour; fades with the blob's weight |
 | Centres / Motion arrows | centre dots; arrows show 0.25 s of travel at the current velocity |
 | Click the image | selects the blob that dominates that pixel: cyan outline, plus its stored and current values and the group it follows |
@@ -120,7 +123,7 @@ Press **D**, or set `debug_enabled` on the player, to open the debug panel.
 | Timeline | live blobs across the clip, the selected blob's lifetime in cyan; click or drag to scrub |
 | GPU timings | milliseconds for the slice+bin and raster passes |
 
-Keys: **M** cycles the view, **O** toggles outlines, **Esc** clears the selection.
+Keys: **M** cycles the view, **B** steps through showing only the 4, 8, 16 or 32-bit blobs, **O** toggles outlines, **Esc** clears the selection.
 **P** hides the panel and timeline while keeping the debug view, overlays, picking
 and editing on (a small label in the corner names the view); press P again to bring them back.
 
@@ -179,7 +182,8 @@ render size, and never goes past the brightest or darkest neighbouring pixel, so
 edges get crisper without halos. It costs almost nothing and doesn't touch the
 file; it only changes the display.
 With the panel closed the debug code is skipped. The same views are available
-offline: `tools/render_jyvw.gd ... --view coverage --outlines 1 --centres --arrows`.
+offline: `tools/render_jyvw.gd ... --view coverage --outlines 1 --centres --arrows`
+(and `--only-bits 4`).
 
 The HUD shows time, source frame (fractional between frames), render vs source
 resolution, live blobs, and the busiest tile. If it reports **OVERFLOW**, raise

@@ -8,11 +8,12 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Blob columns as raw 32-bit words (one column per value; layout in jyvw_file.gd):
-// 6 f32 columns, 18 data columns (f16 pairs when compact, else f32), 1 i32 parent column.
+// 6 f32 columns, 18 data columns (f16 pairs when compact, else f32), 1 i32 parent column,
+// then 2 bits per blob: its colour bits in the file (0 = 4, 1 = 8, 2 = 16, 3 = 32).
 layout(set = 0, binding = 0, std430) restrict readonly buffer Blobs { uint d[]; } blobs;
 // 4 vec4 per blob that shows, packed together in the order they were found:
 //                  (mean.x, mean.y, conic.a, conic.b), (conic.c, weight, life, id bits),
-//                  (rgb, parent group), (velocity px/s, -, -)   [life = (t - t0) / temporal sigma]
+//                  (rgb, parent group), (velocity px/s, hidden 0/1, colour bits 0-3)   [life = (t - t0) / temporal sigma]
 layout(set = 0, binding = 1, std430) restrict writeonly buffer Sliced { vec4 s[]; } sliced;
 layout(set = 0, binding = 2, std430) restrict buffer Counts { uint c[]; } counts;
 layout(set = 0, binding = 3, std430) restrict writeonly buffer Lists { uint l[]; } lists;
@@ -33,7 +34,8 @@ layout(push_constant, std430) uniform Params {
 	uint count;       // number of blobs
 	uint cap;         // max entries per tile list
 	uint compact;     // 1 = compact records
-	uint flags;       // debug flags (bit 2 = motion arrows: widen bins to fit them)
+	uint flags;       // debug flags (bit 2 = motion arrows: widen bins to fit them;
+	                  // bits 8-11: hide blobs with 4, 8, 16, 32-bit colours)
 	float arrow_secs; // arrow length in seconds of motion
 	float period;     // > 0: looping clip, time wraps with this period
 	uint group_count; // number of group tracks
@@ -75,6 +77,10 @@ float B(uint i, uint k) {
 
 int parent_of(uint i) {
 	return int(blobs.d[6u * pc.count + 18u * data_stride() + i]);
+}
+
+uint bits_of(uint i) {
+	return (blobs.d[7u * pc.count + 18u * data_stride() + i / 16u] >> (2u * (i % 16u))) & 3u;
 }
 
 float G(uint gi, uint k) {
@@ -153,6 +159,9 @@ void main() {
 	int ty1 = clamp(int(floor(hi.y / float(TILE))), 0, int(pc.tiles_y) - 1);
 
 	vec2 vel = vel_n * pc.scale_px;
+	uint bits = bits_of(i);
+	bool hidden = (pc.flags & (256u << bits)) != 0u;
+	if (hidden) col = vec3(0.0);      // still takes its share of the picture, as black
 	uint slot = atomicAdd(stats.live, 1u);
 	if (slot >= stats.sliced_cap) {   // can't happen: the buffer fits every block that shows at once
 		atomicAdd(stats.overflow, 1u);
@@ -161,7 +170,7 @@ void main() {
 	sliced.s[slot * 4u + 0u] = vec4(m, ca, cb);
 	sliced.s[slot * 4u + 1u] = vec4(cd, w, dt / st, uintBitsToFloat(i));
 	sliced.s[slot * 4u + 2u] = vec4(col, float(parent));
-	sliced.s[slot * 4u + 3u] = vec4(vel, 0.0, 0.0);
+	sliced.s[slot * 4u + 3u] = vec4(vel, hidden ? 1.0 : 0.0, float(bits));
 
 	for (int ty = ty0; ty <= ty1; ty++) {
 		for (int tx = tx0; tx <= tx1; tx++) {

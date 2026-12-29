@@ -25,7 +25,8 @@ How-to docs: [Encode/README.md](Encode/README.md) (install, options, recipes),
 | `analyze.py` | Quick look at a video; suggests settings, per scene with `--per-scene`, and writes a batch file (`--script`) into the output folder | `jyvenc/analyze.py`, `io`, `assemble.parse_numbers` |
 | `assemble.py` | Joins scene files (or any clips) end to end into one `.jyvw` | `jyvenc/assemble.py` |
 | `stream.py` | Cuts a `.jyvw` into short parts plus `manifest.json` for streaming | `jyvenc/stream.py` |
-| `shrink.py` | Makes a smaller `.jyvw` from an existing one, no source needed | `model`, `render`, `rounding`, `io` |
+| `shrink.py` | Makes a smaller `.jyvw` from an existing one, no source needed | `lowdetail`, `colour_bits`, `io` |
+| `lowdetail.py` | Writes low-detail versions (`_low50`, `_low25`, …) beside a file or every scene in a folder, plus a `.jyvwlist`; `--test` tries settings on short samples and recommends some | `lowdetail`, `colour_bits`, `io`, `assemble.read_scene_list` |
 | `play.py` | Reference player: renders a `.jyvw` to mp4 / png / frames at any size, fps, speed | `model`, `render`, `light`, `io` |
 
 ## Encode/jyvenc/ — the library
@@ -37,6 +38,8 @@ How-to docs: [Encode/README.md](Encode/README.md) (install, options, recipes),
 | `render.py` | Differentiable PyTorch renderer for one time slice, or a batch of them (`render_frames`, used in training); `render_warp.py` is a faster NVIDIA Warp version it can switch to |
 | `prep.py` | Before fitting: noise estimate, denoise, stabilise, greyscale, held frames, flash and cut checks |
 | `rounding.py` | Smaller files (`--rounding`): measures how much each stored value affects the picture and rounds it to match, just before `io.save` |
+| `colour_bits.py` | 4-, 8-, 16- and 32-bit blob colours mixed in one file: codes to colours and back, and choosing the bits per blob |
+| `lowdetail.py` | `LowDetail`: drops the blobs the picture misses least, in rounds, and refits the rest to the original file |
 | `light.py` | The light track: gain/offset grids for flashes, fitting and merging them |
 | `analyze.py` | Measurements behind `analyze.py` (black bars, watched by `BarWatch`, animation, twos, faces via YuNet in `data/`, flashes) and the settings it suggests |
 | `assemble.py` | Scene lists, playlists and joining; also used by `encode.py` |
@@ -84,8 +87,8 @@ jsDelivr. `samples/` holds base64 copies of clips (`.jyvw.txt`) and two stream f
 - **New encoder option:** `build_parser()` and the relevant `Encoder` method in
   `Encode/encode.py`; document it in `Encode/README.md`; if `analyze.py` should
   suggest it, `suggest()` in `Encode/jyvenc/analyze.py` and `ORDER` in `Encode/analyze.py`.
-- **File format change:** `Encode/jyvenc/io.py` (`save`, `_load_v3`), then
-  `Player/jyvw/jyvw_file.gd` (`_read_v3`, `save_as`) and `parseJyvw` in
+- **File format change:** `Encode/jyvenc/io.py` (`save`, `_load_v3`; version 4 colours in `_pack_colours`, `_unpack_colours`), then
+  `Player/jyvw/jyvw_file.gd` (`_read_v3`, `_read_v4_columns`, `save_as`) and `parseJyvw` in
   `jyvw_web/index.html`; `assemble`, `stream` and `shrink` pass the extra data along.
 - **How blobs look or move:** `slice_at` in `Encode/jyvenc/model.py`, mirrored in
   `jyvw_slice_bin.glsl` and the web shader.

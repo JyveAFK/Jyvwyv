@@ -230,6 +230,14 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
           <option value="2">Dominant blob</option>
           <option value="3">Life stage</option>
           <option value="4">Motion groups</option>
+          <option value="5">Colour bits</option>
+        </select>
+        <select id="only-bits" aria-label="Blobs shown">
+          <option value="-1">Show all blobs</option>
+          <option value="0">Only 4-bit colour blobs</option>
+          <option value="1">Only 8-bit colour blobs</option>
+          <option value="2">Only 16-bit colour blobs</option>
+          <option value="3">Only 32-bit colour blobs</option>
         </select>
         <p class="note" id="view-note">The decoded picture.</p>
         <div class="checks">
@@ -253,9 +261,23 @@ import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.m
 
 // ---------------------------------------------------------------- file format
 // .jyvw v3: "JYVW" + 48-byte header, then one compressed block of columns
-// (struct of arrays). See Encode/jyvenc/io.py save()/_load_v3().
+// (struct of arrays). See Encode/jyvenc/io.py save()/_load_v3(). v4 is the same with
+// colours in 4, 8, 16 or 32 bits, mixed: the blobs are in that order, and four counts
+// after the header say how many there are of each (Encode/jyvenc/colour_bits.py).
 const TICKS = 10000;
 const HEADER = 52;
+const BITS = [4, 8, 16, 32];
+const COLOUR_EPS = 0.001, DRIFT_MAX = 8;
+
+// what each colour code (or drift code, before dividing by the blob's reach) stands for
+function codeTable(bits, drift) {
+  const top = 2 ** bits - 1, mid = 2 ** (bits - 1) - 1;
+  return Float32Array.from({ length: top + 1 }, (_, code) => {
+    if (drift) { const k = (code - mid) / mid; return k * Math.abs(k) * DRIFT_MAX; }
+    const c = Math.min(Math.max(code / top, COLOUR_EPS), 1 - COLOUR_EPS);
+    return Math.log(c / (1 - c));
+  });
+}
 
 function halfToFloat(h) {
   const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
@@ -284,7 +306,7 @@ async function parseJyvw(buf) {
   if (magic !== "JYVW") throw new Error("This isn't a .jyvw file (wrong signature).");
   const hv = new DataView(buf);
   const ver = hv.getUint32(4, true);
-  if (ver !== 3) throw new Error(`This is a version ${ver} .jyvw file; the web player reads version 3. Re-save it with the current encoder (python shrink.py in.jyvw out.jyvw --keep 1).`);
+  if (ver !== 3 && ver !== 4) throw new Error(`This is a version ${ver} .jyvw file; the web player reads versions 3 and 4. Re-save it with the current encoder (python shrink.py in.jyvw out.jyvw --keep 1).`);
   const h = {
     flags: hv.getUint32(8, true), srcW: hv.getUint32(12, true), srcH: hv.getUint32(16, true),
     aspect: hv.getFloat32(20, true), fps: hv.getFloat32(24, true), duration: hv.getFloat32(28, true),
@@ -293,7 +315,9 @@ async function parseJyvw(buf) {
   };
   h.compact = !!(h.flags & 1);
   h.loop = !!(h.flags & 2);
-  const raw = await decompress(u8.subarray(HEADER, HEADER + h.stored), h.method, h.rawSize);
+  const start = ver === 4 ? HEADER + 16 : HEADER;
+  const counts = ver === 4 ? BITS.map((_, k) => hv.getUint32(HEADER + 4 * k, true)) : null;
+  const raw = await decompress(u8.subarray(start, start + h.stored), h.method, h.rawSize);
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const n = h.n, G = h.groups;
   let pos = 0;
@@ -317,7 +341,41 @@ async function parseJyvw(buf) {
   const grey = !!(h.flags & 8);       // greyscale files store only the red colour and colour rate
   for (const k of names) {
     if (grey && (k === "colG" || k === "colB" || k === "crG" || k === "crB")) continue;
+    if (counts && /^c[or]/.test(k)) continue;        // v4 stores the colours separately, below
     c[k] = f16col();
+  }
+  // each blob's colour bits, as an index into BITS
+  const bits = new Uint8Array(n).fill(h.compact ? 2 : 3);
+  if (counts) {
+    const channels = grey ? ["R"] : ["R", "G", "B"];
+    for (const ch of channels) { c["col" + ch] = new Float32Array(n); c["cr" + ch] = new Float32Array(n); }
+    let first = 0;
+    counts.forEach((m, k) => {
+      if (!m) return;
+      bits.fill(k, first, first + m);
+      for (const drift of [false, true]) {
+        const table = k < 2 ? codeTable(BITS[k], drift) : null;
+        for (const ch of channels) {
+          const out = c[(drift ? "cr" : "col") + ch];
+          for (let i = 0; i < m; i++) {
+            const b = first + i;
+            if (k === 3) out[b] = dv.getFloat32(pos + 4 * i, true);
+            else if (k === 2) out[b] = halfToFloat(dv.getUint16(pos + 2 * i, true));
+            else {
+              out[b] = table[k === 1 ? raw[pos + i] : (raw[pos + (i >> 1)] >> (4 * (i & 1))) & 15];
+              if (drift) {     // drift codes count the change over the longer side of the blob's life
+                const st3 = 3 * Math.exp(c.logSt[b]);
+                const reach = h.loop ? Math.min(st3, h.duration / 2)
+                  : Math.min(st3, Math.max(tEndRel[b] - t0Rel[b], t0Rel[b]));
+                out[b] /= Math.min(Math.max(reach, 1e-3), 1e3);
+              }
+            }
+          }
+          pos += [(m + 1) >> 1, m, 2 * m, 4 * m][k];
+        }
+      }
+      first += m;
+    });
   }
   if (grey) { c.colG = c.colB = c.colR; c.crG = c.crB = c.crR; }
   const parent = i32(n);
@@ -334,7 +392,7 @@ async function parseJyvw(buf) {
     const vals = f32(K * gw * gh * 6);
     light = { gw, gh, times, vals };
   }
-  return { h, n, G, tStart, tEndRel, t0Rel, fade, muX, muY, c, parent, gcols, light, bytes: buf.byteLength };
+  return { h, n, G, tStart, tEndRel, t0Rel, fade, muX, muY, c, bits, parent, gcols, light, bytes: buf.byteLength };
 }
 
 // The light grid at time t (gh * gw * 6 values: gain rgb, offset rgb per node,
@@ -376,6 +434,11 @@ vec3 lifeColour(float x) {   // fading in = green, peak = white, fading out = re
   float k = clamp(abs(x) / 3.0, 0.0, 1.0);
   return x < 0.0 ? mix(vec3(1.0), vec3(0.1, 0.9, 0.2), k) : mix(vec3(1.0), vec3(1.0, 0.15, 0.1), k);
 }
+// colour bits in the file: 4 = orange, 8 = green, 16 = blue, 32 = pink
+vec3 bitsColour(float k) {
+  return k < 0.5 ? vec3(1.0, 0.55, 0.1) : k < 1.5 ? vec3(0.25, 0.85, 0.35)
+       : k < 2.5 ? vec3(0.3, 0.55, 1.0) : vec3(1.0, 0.35, 0.85);
+}
 vec3 heat(float x) {         // black -> blue -> green -> yellow -> white
   x = clamp(x, 0.0, 1.0);
   vec3 c0 = vec3(0.02, 0.02, 0.08), c1 = vec3(0.10, 0.25, 0.95), c2 = vec3(0.10, 0.80, 0.30),
@@ -395,11 +458,13 @@ in vec4 a0; // t0, logSt, mu.x, mu.y
 in vec4 a1; // vel.x, vel.y, acc.x, acc.y
 in vec4 a2; // logS.x, logS.y, sizeRate.x, sizeRate.y
 in vec4 a3; // theta, spin, weight, parent (-1 = none)
-in vec4 a4; // colour logits rgb
+in vec4 a4; // colour logits rgb, colour bits (0 = 4, 1 = 8, 2 = 16, 3 = 32)
 in vec4 a5; // colour-logit rates rgb
 in vec4 a6; // t_start, t_end, fade
 uniform float uTime, uPeriod, uAspect, uWidthPx;
 uniform int uGroups;
+uniform float uOnlyBits;        // show only blobs with these colour bits, -1 = all
+bool hiddenBlob() { return uOnlyBits > -0.5 && abs(a4.w - uOnlyBits) > 0.5; }
 uniform sampler2D uGroupTex;
 const float GROW = 1.3862944;   // ln 4
 float wrapdt(float d) { return d - uPeriod * floor(d / uPeriod + 0.5); }
@@ -450,18 +515,22 @@ const vec4 OFF = vec4(2.0, 2.0, 2.0, 1.0);   // outside the view: culled
 
 // image / life / dominant passes: quad over the 3-sigma ellipse
 const blobVS = sliceGLSL + colourGLSL + /* glsl */`
-uniform int uPass;          // 0 image, 1 life stage, 2 dominant blob, 3 dominant group
+uniform int uPass;          // 0 image, 1 life stage, 2 dominant blob, 3 dominant group, 4 its colour bits
+uniform bool uCull;         // hidden blobs take no part at all (otherwise their share turns black)
 out vec2 vLocal;
 out vec3 vColor;
 out float vWeight;
 void main() {
   Blob b;
-  if (!sliceBlob(b)) { gl_Position = OFF; vLocal = vec2(0.0); vColor = vec3(0.0); vWeight = 0.0; return; }
+  bool hidden = hiddenBlob();
+  if (!sliceBlob(b) || (hidden && (uCull || uPass >= 2))) { gl_Position = OFF; vLocal = vec2(0.0); vColor = vec3(0.0); vWeight = 0.0; return; }
   gl_Position = toClip(b.mean + rot(corner * b.scale, b.theta));
   vLocal = corner; vWeight = b.w;
   vColor = uPass == 1 ? lifeColour(b.life)
          : uPass == 2 ? idColour(uint(gl_InstanceID))
-         : uPass == 3 ? groupColour(b.parent) : b.col;
+         : uPass == 3 ? groupColour(b.parent)
+         : uPass == 4 ? bitsColour(a4.w) : b.col;
+  if (hidden) vColor = vec3(0.0);
 }`;
 const blobFS = /* glsl */`
 precision highp float;
@@ -493,7 +562,7 @@ out vec3 vRing;
 out float vVis;
 void main() {
   Blob b;
-  if (!sliceBlob(b)) { gl_Position = OFF; vLocal = vec2(0.0); vOffPx = vec2(0.0); vRing = vec3(0.0); vVis = 0.0; return; }
+  if (!sliceBlob(b) || hiddenBlob()) { gl_Position = OFF; vLocal = vec2(0.0); vOffPx = vec2(0.0); vRing = vec3(0.0); vVis = 0.0; return; }
   vec2 e = max(vec2(1.0), 3.5 / (b.scale * uWidthPx) / 3.0);   // at least 3.5 px out
   vec2 local = corner * e;                                     // in sigmas, up to 3 * e
   vec2 off = rot(local * b.scale, b.theta);
@@ -532,7 +601,7 @@ out float vLenPx;
 out float vVis;
 void main() {
   Blob b;
-  if (!sliceBlob(b)) { gl_Position = OFF; vAlong = vec2(0.0); vLenPx = 0.0; vVis = 0.0; return; }
+  if (!sliceBlob(b) || hiddenBlob()) { gl_Position = OFF; vAlong = vec2(0.0); vLenPx = 0.0; vVis = 0.0; return; }
   vec2 v = b.vel * uArrowSecs;
   float lenPx = length(v) * uWidthPx;
   if (lenPx < 2.0) { gl_Position = OFF; vAlong = vec2(0.0); vLenPx = 0.0; vVis = 0.0; return; }
@@ -569,7 +638,7 @@ precision highp float;
 precision highp int;
 precision highp sampler2D;
 uniform sampler2D uAcc, uAux, uLight;
-uniform int uMode;          // 0 image, 1 coverage, 2 dominant blob, 3 life stage, 4 groups
+uniform int uMode;          // 0 image, 1 coverage, 2 dominant blob, 3 life stage, 4 groups, 5 colour bits
 uniform int uLightOn;       // 1: apply the light grid (flashes), image view only
 uniform ivec2 uLightN;      // grid nodes across, down
 out vec4 outColor;
@@ -601,7 +670,7 @@ void main() {
   }
   if (uMode == 1) {
     rgb = heat((log(a.a + 1e-7) / log(10.0) + 4.0) / 5.0);   // 1e-4 .. 10 total weight
-  } else if (uMode == 2 || uMode == 4) {
+  } else if (uMode == 2 || uMode >= 4) {
     vec4 d = texelFetch(uAux, p, 0);
     rgb = d.a < 0.5 ? vec3(0.0) : d.rgb * (0.35 + 0.65 * lum);
   } else if (uMode == 3) {
@@ -617,6 +686,7 @@ emptyGroups.needsUpdate = true;
 const shared = {   // uniforms every blob pass reads
   uTime: { value: 0 }, uPeriod: { value: 0 }, uAspect: { value: 0.5625 }, uWidthPx: { value: 320 },
   uGroups: { value: 0 }, uGroupTex: { value: emptyGroups },
+  uOnlyBits: { value: -1 },
 };
 const additive = {
   transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide,
@@ -634,9 +704,9 @@ const mat = (vs, fs, extra, opts) => new THREE.RawShaderMaterial({
   uniforms: { ...shared, ...extra }, ...opts,
 });
 // (y is flipped into screen space, which reverses the winding: all passes are double-sided)
-const imageMat = mat(blobVS, blobFS, { uPass: { value: 0 } }, additive);
-const lifeMat = mat(blobVS, blobFS, { uPass: { value: 1 } }, additive);
-const domMat = mat(blobVS, blobFS, { uPass: { value: 2 } },
+const imageMat = mat(blobVS, blobFS, { uPass: { value: 0 }, uCull: { value: false } }, additive);
+const lifeMat = mat(blobVS, blobFS, { uPass: { value: 1 }, uCull: { value: false } }, additive);
+const domMat = mat(blobVS, blobFS, { uPass: { value: 2 }, uCull: { value: true } },
   { depthTest: true, depthWrite: true, depthFunc: THREE.LessDepth, side: THREE.DoubleSide, blending: THREE.NoBlending });
 const markMat = mat(markVS, markFS, { uRingColour: { value: 0 }, uRings: { value: false }, uDots: { value: false } }, over);
 const arrowMat = mat(arrowVS, arrowFS, { uArrowSecs: { value: 0.25 } }, over);
@@ -697,7 +767,7 @@ function makeGPU(clip) {
     A[1].set([c.velX[i], c.velY[i], c.accX[i], c.accY[i]], j);
     A[2].set([c.logSX[i], c.logSY[i], c.srX[i], c.srY[i]], j);
     A[3].set([c.theta[i], c.ang[i], c.weight[i], clip.parent[i]], j);
-    A[4].set([c.colR[i], c.colG[i], c.colB[i], 0], j);
+    A[4].set([c.colR[i], c.colG[i], c.colB[i], clip.bits[i]], j);
     A[5].set([c.crR[i], c.crG[i], c.crB[i], 0], j);
     A[6].set([ts, ts + clip.tEndRel[i], clip.fade[i], 0], j);
   }
@@ -726,15 +796,15 @@ function useGPU(g, t) {
 }
 
 // debug settings (set from the panel)
-const debug = { mode: 0, rings: false, dots: false, arrows: false };
-const MODE = { image: 0, coverage: 1, dominant: 2, life: 3, groups: 4 };
+const debug = { mode: 0, onlyBits: -1, rings: false, dots: false, arrows: false };
+const MODE = { image: 0, coverage: 1, dominant: 2, life: 3, groups: 4, bits: 5 };
 
 let lightTex = null;
 function setLight(list) {
   // the first part with a flash at this moment (stream parts carry their own keys)
   let L = null;
   for (const it of list) { L = lightAt(it.gpu.light, it.t); if (L) break; }
-  resolveMat.uniforms.uLightOn.value = L ? 1 : 0;
+  resolveMat.uniforms.uLightOn.value = L && debug.onlyBits < 0 ? 1 : 0;
   if (!L) return;
   const W = 2 * L.gw, H = L.gh;
   if (!lightTex || lightTex.image.width !== W || lightTex.image.height !== H) {
@@ -759,6 +829,8 @@ function draw(list, aspect) {
   setLight(list);
   shared.uWidthPx.value = w;
   shared.uAspect.value = aspect;
+  shared.uOnlyBits.value = debug.onlyBits;
+  imageMat.uniforms.uCull.value = debug.mode === MODE.coverage;
   renderer.setClearColor(0x000000, 0);
   const acc = target("acc", w, h, "float");
   renderer.setRenderTarget(acc);
@@ -766,9 +838,9 @@ function draw(list, aspect) {
   for (const it of list) { useGPU(it.gpu, it.t); renderer.render(passes.image.scene, camera); }
   resolveMat.uniforms.uAcc.value = acc.texture;
   resolveMat.uniforms.uMode.value = debug.mode;
-  if (debug.mode === MODE.dominant || debug.mode === MODE.groups) {
+  if (debug.mode === MODE.dominant || debug.mode === MODE.groups || debug.mode === MODE.bits) {
     const dom = target("dom", w, h, "byte");
-    domMat.uniforms.uPass.value = debug.mode === MODE.groups ? 3 : 2;
+    domMat.uniforms.uPass.value = debug.mode === MODE.groups ? 3 : debug.mode === MODE.bits ? 4 : 2;
     renderer.setRenderTarget(dom);
     renderer.clear(true, true, false);
     for (const it of list) { useGPU(it.gpu, it.t); renderer.render(passes.dom.scene, camera); }
@@ -808,7 +880,7 @@ function sliceTimeOf(h, t) {
 function fileMedia(clip, name) {
   const gpu = makeGPU(clip);
   return {
-    kind: "file", name, h: clip.h, n: clip.n, G: clip.G, bytes: clip.bytes,
+    kind: "file", name, h: clip.h, n: clip.n, bits: BITS.map((_, k) => clip.bits.reduce((a, b) => a + (b === k), 0)), G: clip.G, bytes: clip.bytes,
     active(t) { return [{ gpu, t: sliceTimeOf(clip.h, t) }]; },
     tick() {}, buffered() { return []; },
     dispose() { gpu.dispose(); },
@@ -944,6 +1016,8 @@ function fillInfo() {
               ["Downloaded", `<span id="dl-info">–</span>`]);
   } else {
     rows.push(["Blobs", media.n.toLocaleString()], ["Motion groups", media.G.toLocaleString()],
+              ["Colour bits", BITS.map((b, k) => [b, media.bits[k]]).filter(([, m]) => m)
+                .map(([b, m]) => `${b}-bit: ${m.toLocaleString()}`).join("<br>") || "–"],
               ["File size", `${kb(media.bytes)} (${(media.bytes / Math.max(media.n, 1)).toFixed(1)} B/blob)`]);
   }
   rows.push(["Drawn at", `<span id="res">–</span>`], ["Display", `<span id="fps">–</span>`]);
@@ -1139,10 +1213,16 @@ const VIEW_NOTES = [
   "Each pixel takes the colour of the blob with the most weight there, so you can see each blob's footprint.",
   "Where each blob is in its life: green = fading in, white = at its peak, red = fading out.",
   "One colour per motion group (blobs sharing a track); grey = moves on its own.",
+  "How many bits the colour of the strongest blob at each pixel takes in the file: orange = 4, green = 8, blue = 16, pink = 32.",
 ];
-$("view-mode").addEventListener("change", (e) => {
-  debug.mode = +e.target.value; $("view-note").textContent = VIEW_NOTES[debug.mode]; dirty = true;
-});
+function setView() {
+  debug.mode = +$("view-mode").value; debug.onlyBits = +$("only-bits").value;
+  $("view-note").textContent = VIEW_NOTES[debug.mode] + (debug.onlyBits < 0 ? ""
+    : ` Only the ${BITS[debug.onlyBits]}-bit blobs are drawn; everything else is black, so the brightness shows how much of the picture is theirs.`);
+  dirty = true;
+}
+$("view-mode").addEventListener("change", setView);
+$("only-bits").addEventListener("change", setView);
 for (const [id, key] of [["opt-rings", "rings"], ["opt-dots", "dots"], ["opt-arrows", "arrows"]]) {
   $(id).addEventListener("change", (e) => { debug[key] = e.target.checked; dirty = true; });
 }

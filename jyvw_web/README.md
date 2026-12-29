@@ -13,6 +13,9 @@ Greyscale files (`--grey`) play as grey. Files encoded with `--crop` play as the
 picture only; the black bars aren't drawn (picture adjustments and the bars are in
 the Godot player for now).
 
+Files with 4 and 8-bit colours (`--colour-bits`) play too. The debug view has a **Colour
+bits** mode, and the list under it shows only the 4, 8, 16 or 32-bit blobs.
+
 ## Hosting
 
 Put this folder on any static web server. Opening `index.html` straight from

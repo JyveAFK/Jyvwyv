@@ -4,25 +4,27 @@ extends Control
 ## timeline of live blobs, and GPU pass timings.
 ##
 ## Keys (handled by the player): D toggle, P hide/show the panel (the debug view stays on),
-## M cycle view, O outlines, Esc deselect.
+## M cycle view, B show only the 4 / 8 / 16 / 32-bit blobs, O outlines, Esc deselect.
 ## Click a pixel of the image to select the blob that dominates it.
 ## Editing: Shift+drag box-selects, Shift+click adds/removes a blob, Del deletes the selection
 ## ("Delete on click" deletes whatever you click), Alt+wheel scales the selection, the Blob
 ## section edits the clicked blob, Ctrl+Z undoes, Ctrl+S saves a copy with the edits.
 
-const VIEW_NAMES := ["Image", "Coverage", "Dominant blob", "Life stage", "Groups"]
+const VIEW_NAMES := ["Image", "Coverage", "Dominant blob", "Life stage", "Groups", "Colour bits"]
 const VIEW_HELP := [
 	"Normal image.",
 	"Total blob weight per pixel (log scale).\nBlack/blue = barely covered: one faint blob decides the colour there (stragglers live here). Yellow/white = many blobs.",
 	"Each pixel coloured by the blob with the most weight there, shaded by brightness.",
 	"Green = fading in, white = at its peak, red = fading out.",
 	"Each pixel coloured by the group track of its dominant blob. Grey = blobs moving on their own.",
+	"Each pixel coloured by how many bits its dominant blob's colour takes in the file.\nOrange = 4, green = 8, blue = 16, pink = 32.",
 ]
 const RING_SIGMAS := [1.0, 2.0, 3.0]
 const TIMELINE_BINS := 600
 
 var player: Node                 ## the JyvwPlayer that owns this overlay
 var mode := 0
+var only_bits := -1              ## show only blobs with these colour bits (index into JyvwFile.BITS), -1 = all
 var outlines := true
 var ring_sigma_index := 0
 var ring_colour := 0             ## 0 white, 1 blob colour, 2 unique per blob, 3 group
@@ -42,6 +44,7 @@ var _sel_fields := PackedFloat32Array()
 var _sel_parent := -1
 
 var _view_opt: OptionButton
+var _bits_opt: OptionButton
 var _outline_chk: CheckBox
 var _sigma_opt: OptionButton
 var _colour_opt: OptionButton
@@ -94,12 +97,14 @@ func _ready() -> void:
 	scroll.add_child(box)
 
 	var title := Label.new()
-	title.text = "Debug  (D off, P hide panel, M view, O outlines, click = inspect, Esc = clear)"
+	title.text = "Debug  (D off, P hide panel, M view, B colour bits, O outlines, click = inspect, Esc = clear)"
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.add_theme_font_size_override("font_size", 12)
 	box.add_child(title)
 
 	_view_opt = _option(box, "View", VIEW_NAMES, func(i): mode = i; _refresh())
+	_bits_opt = _option(box, "Show", ["All blobs", "Only 4-bit", "Only 8-bit", "Only 16-bit", "Only 32-bit"],
+		func(i): only_bits = i - 1; _refresh())
 	var row := HBoxContainer.new()
 	box.add_child(row)
 	_outline_chk = _check(row, "Outlines", outlines, func(on): outlines = on)
@@ -249,9 +254,13 @@ func _refresh() -> void:
 	if _view_opt:
 		_view_opt.selected = mode
 		_outline_chk.button_pressed = outlines
+		_bits_opt.selected = only_bits + 1
 		_help.text = VIEW_HELP[mode]
+		if only_bits >= 0:
+			_help.text += "\nOnly the blobs with %d-bit colours are drawn. Everything else is black, so the brightness shows how much of the picture is theirs." % JyvwFile.BITS[only_bits]
 	if _hidden_hint:
-		_hidden_hint.text = "Debug: %s  (P shows the panel)" % VIEW_NAMES[mode]
+		_hidden_hint.text = "Debug: %s%s  (P shows the panel)" % [VIEW_NAMES[mode],
+			", only %d-bit blobs" % JyvwFile.BITS[only_bits] if only_bits >= 0 else ""]
 
 
 # --- called by the player ----------------------------------------------------
@@ -260,6 +269,10 @@ func set_file(f: JyvwFile) -> void:
 	_file = f
 	_update_edit_status("Shift+drag over stray blobs, then Del.")
 	_hist = f.live_histogram(TIMELINE_BINS)
+	if _bits_opt:
+		var n := f.bits_counts()
+		for k in n.size():
+			_bits_opt.set_item_text(k + 1, "Only %d-bit (%d)" % [JyvwFile.BITS[k], n[k]])
 	_hist_max = 1
 	for v in _hist:
 		_hist_max = maxi(_hist_max, v)
@@ -279,6 +292,19 @@ func toggle_panel() -> void:
 
 func cycle_mode() -> void:
 	mode = (mode + 1) % VIEW_NAMES.size()
+	_refresh()
+
+
+## All blobs, then only those with each kind of colour bits the file has.
+func cycle_bits() -> void:
+	if _file == null:
+		return
+	var n := _file.bits_counts()
+	only_bits += 1
+	while only_bits < n.size() and n[only_bits] == 0:
+		only_bits += 1
+	if only_bits >= n.size():
+		only_bits = -1
 	_refresh()
 
 
@@ -351,7 +377,7 @@ func deselect() -> void:
 
 ## Renderer settings for this frame.
 func params() -> Dictionary:
-	var flags: int = JyvwRenderer.FLAG_PICK
+	var flags: int = JyvwRenderer.FLAG_PICK | JyvwRenderer.only_bits_flags(only_bits)
 	if outlines:
 		flags |= JyvwRenderer.FLAG_OUTLINES
 		if ring_colour == 1:
@@ -409,7 +435,8 @@ func _describe(render_size: Vector2i) -> String:
 		b.pos_now.x * px, b.pos_now.y * px, b.size_now.x * px, b.size_now.y * px,
 		rad_to_deg(b.theta_now)])
 	lines.append("     colour #%s  speed %.0f px/s" % [b.colour_now.to_html(false), b.vel_now.length() * px])
-	lines.append("STORED  weight %.3f  colour #%s" % [b.weight, b.colour.to_html(false)])
+	lines.append("STORED  weight %.3f  colour #%s (%d-bit)" % [b.weight, b.colour.to_html(false),
+		JyvwFile.BITS[_file.blob_bits[selected]]])
 	lines.append("  vel (%.1f, %.1f) px/s  accel (%.1f, %.1f) px/s^2" % [
 		b.vel.x * px, b.vel.y * px, b.acc.x * px, b.acc.y * px])
 	lines.append("  spin %.1f deg/s  growth (%.2f, %.2f) /s  colour drift (%.2f, %.2f, %.2f)" % [

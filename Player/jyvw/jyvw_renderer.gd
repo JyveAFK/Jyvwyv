@@ -19,10 +19,11 @@ var is_local := false
 var tile_cap := 1024          ## max blobs per 16x16 tile; raise if the HUD reports overflow
 var background := Color.BLACK
 
-## Debug view (see jyvw_raster.glsl): 0 image, 1 coverage, 2 dominant blob, 3 life stage, 4 groups
-enum { MODE_IMAGE, MODE_COVERAGE, MODE_DOMINANT, MODE_LIFE, MODE_GROUPS }
+## Debug view (see jyvw_raster.glsl): 0 image, 1 coverage, 2 dominant blob, 3 life stage, 4 groups, 5 colour bits
+enum { MODE_IMAGE, MODE_COVERAGE, MODE_DOMINANT, MODE_LIFE, MODE_GROUPS, MODE_BITS }
 enum { FLAG_OUTLINES = 1, FLAG_CENTRES = 2, FLAG_ARROWS = 4, FLAG_PICK = 8,
-	FLAG_RING_BLOB_COLOUR = 16, FLAG_RING_ID_COLOUR = 32, FLAG_RING_GROUP_COLOUR = 64 }
+	FLAG_RING_BLOB_COLOUR = 16, FLAG_RING_ID_COLOUR = 32, FLAG_RING_GROUP_COLOUR = 64,
+	FLAG_HIDE_BITS = 256 }      ## 256, 512, 1024, 2048: hide blobs with 4, 8, 16, 32-bit colours
 const NO_BLOB := 0xFFFFFFFF
 var debug_mode := MODE_IMAGE
 var debug_flags := 0
@@ -71,6 +72,12 @@ var _lut1d := RID()
 var _lut3d := RID()
 var _sampler := RID()
 var _retired: Array = []       ## [rid, frames_left] freed a few frames later (Texture2DRD may still use them)
+
+
+## Flags that show only the blobs with one kind of colour bits (index into
+## JyvwFile.BITS), or every blob (-1). The others' share of the picture turns black.
+static func only_bits_flags(k: int) -> int:
+	return 0 if k < 0 else (0xF * FLAG_HIDE_BITS) & ~(FLAG_HIDE_BITS << k)
 
 
 func _init(device: RenderingDevice, local := false) -> void:

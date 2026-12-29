@@ -1,7 +1,8 @@
 class_name JyvwFile
 extends RefCounted
 ## Reads a .jyvw (JyveWyve space-time splat video) file written by Encode/encode.py.
-## Version 3 is the current format; version 2 and legacy .stsp files also load.
+## Versions 3 and 4 (blobs with 4, 8, 16 or 32-bit colours, mixed) are the current formats;
+## version 2 and legacy .stsp files also load.
 ## The full format description is at the top of Encode/jyvenc/io.py.
 ##
 ## Whatever the version, the blobs end up in one layout that goes straight to the
@@ -11,6 +12,8 @@ extends RefCounted
 ##                colour logit rgb, colour rate rgb, weight
 ##                -> f16 (padded to an even count) when `compact`, else f32
 ##   i32[N]       parent group (-1 = none)
+##   2 bits per blob, 16 blobs to a word: its colour bits in the file (index into BITS).
+##                Only for the debug views: the colours above are already unpacked.
 ## Group tracks (`groups`) are 9 columns of G floats:
 ##   t0, pos.x, pos.y, vel.x, vel.y, acc.x, acc.y, rot, spin
 
@@ -21,6 +24,11 @@ const TICKS := 10000.0
 const _DATA_FIELDS := [3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
 const _F32_FIELDS := {0: 0, 1: 1, 2: 2, 23: 3, 4: 4, 5: 5}
 const GROUP_FLOATS := 9
+## Colour bits a blob can have, in file order, and how the 4- and 8-bit codes turn into
+## colours (see Encode/jyvenc/colour_bits.py).
+const BITS: Array[int] = [4, 8, 16, 32]
+const COLOUR_EPS := 0.001
+const DRIFT_MAX := 8.0
 
 var path := ""
 var version := 0
@@ -37,6 +45,7 @@ var gpu_bytes := PackedByteArray()      ## blob columns, see above
 var groups := PackedFloat32Array()      ## group track columns, see above
 var file_bytes := 0
 var error := ""
+var blob_bits := PackedByteArray()       ## each blob's colour bits, as an index into BITS
 
 ## Editing: blobs deleted in the player (weight set to 0 on the GPU; the original
 ## weights are kept so deletes can be undone). save_as() writes the file without them.
@@ -76,7 +85,7 @@ static func load_file(file_path: String) -> JyvwFile:
 	var magic := fa.get_buffer(4).get_string_from_ascii()
 	if magic == "JYVW":
 		f.version = fa.get_32()
-		if f.version == 3:
+		if f.version == 3 or f.version == 4:
 			f._read_v3(fa)
 		elif f.version == 2:
 			f._read_records(fa, true)
@@ -90,6 +99,9 @@ static func load_file(file_path: String) -> JyvwFile:
 	if not f.error.is_empty():
 		return f
 	f._init_fields()
+	f._add_bits()
+	if f.version == 4:
+		print("[jyvw]   colours: %s" % f.bits_text())
 	print("[jyvw]   v%d%s%s%s%s%s, source %dx%d, %.2fs @ %.2f fps, %d blobs, %d groups, %.1f KiB file, ready in %d ms" %
 		[f.version, " compact" if f.compact else "", ", looping" if f.loop else "",
 		", greyscale" if f.grey else "",
@@ -103,6 +115,43 @@ static func load_file(file_path: String) -> JyvwFile:
 func _init_fields() -> void:
 	for k in 24:
 		_field_col[k] = _F32_FIELDS[k] if _F32_FIELDS.has(k) else 6 + _DATA_FIELDS.find(k)
+
+
+## Files without a precision per blob: 16-bit colours, or 32-bit when saved with --full.
+func _native_bits() -> int:
+	return 2 if compact else 3
+
+
+## Put each blob's colour bits at the end of gpu_bytes.
+func _add_bits() -> void:
+	if blob_bits.size() != count:
+		blob_bits.resize(count)
+		blob_bits.fill(_native_bits())
+	var packed := PackedByteArray()
+	packed.resize(ceili(count / 16.0) * 4)
+	for i in range(0, count, 4):
+		var v := 0
+		for k in mini(4, count - i):
+			v |= blob_bits[i + k] << (2 * k)
+		packed[i >> 2] = v
+	gpu_bytes.append_array(packed)
+
+
+## How many blobs have each of the BITS.
+func bits_counts() -> Array:
+	var out := []
+	for k in BITS.size():
+		out.append(blob_bits.count(k))
+	return out
+
+
+func bits_text() -> String:
+	var parts := PackedStringArray()
+	var n: Array = bits_counts()
+	for k in BITS.size():
+		if n[k] > 0:
+			parts.append("%d-bit %d" % [BITS[k], n[k]])
+	return ", ".join(parts)
 
 
 ## Full frame size in source pixels (the picture plus any cropped bars).
@@ -148,6 +197,10 @@ func _read_v3(fa: FileAccess) -> void:
 	var method := fa.get_32()
 	var stored := fa.get_32()
 	var raw_size := fa.get_32()
+	var counts := []
+	if version == 4:
+		for k in BITS.size():
+			counts.append(fa.get_32())
 	var payload := fa.get_buffer(stored)
 	if payload.size() != stored:
 		_fail("file truncated")
@@ -190,9 +243,13 @@ func _read_v3(fa: FileAccess) -> void:
 	gpu_bytes.append_array(raw.slice(n * 12, n * 24))    # fade, mu.x, mu.y
 	var p := n * 24
 	var cols := {}
+	if version == 4:
+		p = _read_v4_columns(raw, counts, data_stride, cols)
 	for j in 18:
 		var fld: int = _DATA_FIELDS[j]
-		if grey and fld in GREY_DROP:
+		if version == 4:
+			pass
+		elif grey and fld in GREY_DROP:
 			cols[j] = cols[11] if fld < 20 else cols[14]     # green/blue = red (colour, colour rate)
 		else:
 			cols[j] = raw.slice(p, p + data_stride)
@@ -213,6 +270,104 @@ func _read_v3(fa: FileAccess) -> void:
 	if (flags & 16) != 0 and raw.size() >= p + 16:
 		matte = {"full_w": raw.decode_u32(p), "full_h": raw.decode_u32(p + 4),
 			"x": raw.decode_u32(p + 8), "y": raw.decode_u32(p + 12)}
+
+
+## The data columns of a version 4 file (layout in Encode/jyvenc/io.py), with the colours
+## unpacked to floats. Fills cols (one PackedByteArray per data column) and returns where
+## the parent column starts.
+func _read_v4_columns(raw: PackedByteArray, counts: Array, data_stride: int, cols: Dictionary) -> int:
+	var n := count
+	var p := n * 24
+	for j in 18:
+		if _DATA_FIELDS[j] < 16 or _DATA_FIELDS[j] > 21:
+			cols[j] = raw.slice(p, p + data_stride)
+			p += data_stride
+	if compact and counts[3] > 0:            # 32-bit colours need 32-bit columns on the GPU
+		compact = false
+		for j in cols:
+			var wide := PackedFloat32Array()
+			wide.resize(n)
+			for i in n:
+				wide[i] = cols[j].decode_half(i * 2)
+			cols[j] = wide.to_byte_array()
+	var channels := [0] if grey else [0, 1, 2]
+	for c in channels:
+		for j in [11 + c, 14 + c]:
+			cols[j] = PackedByteArray()
+			cols[j].resize((n + (n & 1)) * 2 if compact else n * 4)
+	blob_bits = PackedByteArray()
+	var first := 0
+	for k in BITS.size():
+		var m: int = counts[k]
+		if m == 0:
+			continue
+		var run := PackedByteArray()
+		run.resize(m)
+		run.fill(k)
+		blob_bits.append_array(run)
+		var reach := _reaches(first, m, cols[0]) if k < 2 else PackedFloat32Array()
+		var table := PackedFloat32Array()
+		for drift in [false, true]:
+			if k < 2:
+				table = _code_table(BITS[k], drift)
+			for c in channels:
+				var j: int = (14 if drift else 11) + c
+				var col: PackedByteArray = cols[j]
+				for i in m:
+					var v: float
+					if k == 0:
+						v = table[(raw[p + (i >> 1)] >> (4 * (i & 1))) & 15]
+					elif k == 1:
+						v = table[raw[p + i]]
+					elif k == 2:
+						v = raw.decode_half(p + i * 2)
+					else:
+						v = raw.decode_float(p + i * 4)
+					if drift and k < 2:
+						v /= reach[i]
+					if compact:
+						col.encode_half((first + i) * 2, v)
+					else:
+						col.encode_float((first + i) * 4, v)
+				cols[j] = col
+				p += [(m + 1) >> 1, m, m * 2, m * 4][k]
+		first += m
+	if grey:
+		for c in [1, 2]:
+			cols[11 + c] = cols[11]
+			cols[14 + c] = cols[14]
+	return p
+
+
+## What each colour code (or drift code, before dividing by the blob's reach) stands for.
+static func _code_table(bits: int, drift: bool) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	var top := (1 << bits) - 1
+	var mid := (1 << (bits - 1)) - 1
+	for code in top + 1:
+		if drift:
+			var k := (code - mid) / float(mid)
+			out.append(k * absf(k) * DRIFT_MAX)
+		else:
+			var c := clampf(code / float(top), COLOUR_EPS, 1.0 - COLOUR_EPS)
+			out.append(log(c / (1.0 - c)))
+	return out
+
+
+## How long a blob shows on the longer side of its peak (what drift codes count in).
+func _reach(dur: float, peak: float, log_st: float) -> float:
+	var r := 3.0 * exp(log_st)
+	r = minf(r, duration * 0.5) if loop else minf(r, maxf(dur - peak, peak))
+	return clampf(r, 1e-3, 1e3)
+
+
+func _reaches(first: int, n: int, log_st: PackedByteArray) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	out.resize(n)
+	for i in n:
+		var b := first + i
+		out[i] = _reach(_dur_rel[b], _t0_rel[b], log_st.decode_half(b * 2) if compact else log_st.decode_float(b * 4))
+	return out
 
 
 ## The light grid at time t (gh * gw * 6 floats: gain rgb, offset rgb per node),
@@ -755,7 +910,7 @@ func _light_to_bytes() -> PackedByteArray:
 	return b
 
 
-## Write a version-3 .jyvw with the edits and without the deleted blobs (same layout
+## Write a .jyvw (version 3, or 4 when it has 4- or 8-bit colours) with the edits and without the deleted blobs (same layout
 ## and compression as Encode/jyvenc/io.py save()). Returns "" on success or an error message.
 func save_as(out_path: String) -> String:
 	var t_begin := Time.get_ticks_msec()
@@ -765,6 +920,19 @@ func save_as(out_path: String) -> String:
 		if not deleted.has(i) and _col_value(1, i) >= _col_value(0, i):
 			keep.append(i)
 	var n := keep.size()
+	# version 4 keeps blobs of the same colour bits together. A 4- or 8-bit blob that was
+	# edited gets 16 bits (its new colour may lie between two codes).
+	var save_bits := blob_bits.duplicate()
+	for e in _undo:
+		if e.kind == "edit":
+			for id in e.ids:
+				save_bits[id] = maxi(save_bits[id], 2)
+	var by_bits := [PackedInt32Array(), PackedInt32Array(), PackedInt32Array(), PackedInt32Array()]
+	for i in keep:
+		by_bits[save_bits[i]].append(i)
+	var mixed: bool = by_bits[_native_bits()].size() != n
+	if mixed:
+		keep = by_bits[0] + by_bits[1] + by_bits[2] + by_bits[3]
 	if n == 0:
 		return "nothing left to save: every blob is deleted"
 	print("[jyvw] saving %s: %d of %d blobs (%d deleted)" % [out_path, n, count, deleted.size()])
@@ -783,7 +951,7 @@ func save_as(out_path: String) -> String:
 	var G := old_groups.size()
 
 	var stride := (n + (n & 1)) * 2 if compact else n * 4
-	var n_data := 14 if grey else 18
+	var n_data := 12 if mixed else (14 if grey else 18)
 	var raw := PackedByteArray()
 	raw.resize(n * 24 + n_data * stride + n * 4 + 9 * G * 4)
 	var have_ticks := _ticks.size() == count
@@ -806,6 +974,8 @@ func save_as(out_path: String) -> String:
 	for c in 18:
 		if grey and _DATA_FIELDS[c] in GREY_DROP:
 			continue
+		if mixed and _DATA_FIELDS[c] >= 16 and _DATA_FIELDS[c] <= 21:
+			continue
 		var src := count * 24 + c * old_stride
 		for j in n:
 			var s := src + keep[j] * w
@@ -814,6 +984,12 @@ func save_as(out_path: String) -> String:
 		dst += stride
 		if (c + 1) % 6 == 0:
 			print("[jyvw]   columns %d / 18" % (c + 1))
+	if mixed:
+		var colours := _pack_colours(by_bits)
+		raw.resize(raw.size() + colours.size())
+		for k in colours.size():
+			raw[dst + k] = colours[k]
+		dst += colours.size()
 	var ppos := dst
 	for j in n:
 		var p := gpu_bytes.decode_s32(gpos + keep[j] * 4)
@@ -839,7 +1015,7 @@ func save_as(out_path: String) -> String:
 		return "cannot write %s (%s)" % [out_path, error_string(FileAccess.get_open_error())]
 	fa.big_endian = false
 	fa.store_buffer("JYVW".to_ascii_buffer())
-	fa.store_32(3)
+	fa.store_32(4 if mixed else 3)
 	fa.store_32((1 if compact else 0) | (2 if loop else 0) | (4 if not lb.is_empty() else 0)
 		| (8 if grey else 0) | (16 if not matte.is_empty() else 0))
 	fa.store_32(src_width)
@@ -852,11 +1028,52 @@ func save_as(out_path: String) -> String:
 	fa.store_32(1)                 # zstd
 	fa.store_32(packed.size())
 	fa.store_32(raw.size())
+	if mixed:
+		for k in BITS.size():
+			fa.store_32(by_bits[k].size())
 	fa.store_buffer(packed)
 	fa.close()
 	print("[jyvw] saved %s: %d blobs, %d groups, %.1f KiB in %d ms" %
-		[out_path, n, G, (packed.size() + 52) / 1024.0, Time.get_ticks_msec() - t_begin])
+		[out_path, n, G, (packed.size() + (68 if mixed else 52)) / 1024.0, Time.get_ticks_msec() - t_begin])
 	return ""
+
+
+## The colour columns of a version 4 file, for the blobs in by_bits (one list per BITS).
+func _pack_colours(by_bits: Array) -> PackedByteArray:
+	var out := PackedByteArray()
+	for k in BITS.size():
+		var ids: PackedInt32Array = by_bits[k]
+		var m := ids.size()
+		if m == 0:
+			continue
+		var top := (1 << BITS[k]) - 1 if k < 2 else 0
+		var mid := (1 << (BITS[k] - 1)) - 1 if k < 2 else 0
+		for fld in ([16, 19] if grey else [16, 17, 18, 19, 20, 21]):
+			var col := PackedByteArray()
+			col.resize([(m + 1) >> 1, m, m * 2, m * 4][k])
+			for i in m:
+				var id := ids[i]
+				var v := get_field(id, fld)
+				if k == 2:
+					col.encode_half(i * 2, clampf(v, -65000.0, 65000.0))
+				elif k == 3:
+					col.encode_float(i * 4, v)
+				else:
+					var code: int
+					if fld < 19:
+						code = clampi(roundi(_sig(v) * top), 0, top)
+					else:
+						var ts := get_field(id, 0)
+						var have := _ticks.size() == count
+						var x := v * _reach(_dur_rel[id] if have else get_field(id, 1) - ts,
+							_t0_rel[id] if have else get_field(id, 2) - ts, get_field(id, 3)) / DRIFT_MAX
+						code = clampi(mid + roundi(signf(x) * sqrt(absf(x)) * mid), 0, 2 * mid)
+					if k == 1:
+						col[i] = code
+					else:
+						col[i >> 1] = col[i >> 1] | (code << (4 * (i & 1)))
+			out.append_array(col)
+	return out
 
 
 static func _sig(x: float) -> float:
@@ -903,13 +1120,22 @@ static func folder_entries(dir: String) -> Dictionary:
 		return {"entries": out, "stream": false}
 	var names := []
 	for f in DirAccess.get_files_at(dir):
-		if f.get_extension().to_lower() in ["jyvw", "stsp"]:
+		# low-detail versions (scene_007_low25.jyvw) aren't more scenes: Encode/lowdetail.py makes them
+		if f.get_extension().to_lower() in ["jyvw", "stsp"] and low_level(f) == 0:
 			names.append(f)
 	names.sort_custom(func(a, b): return a.naturalnocasecmp_to(b) < 0)
 	var out := []
 	for f in names:
 		out.append({"path": dir.path_join(f), "label": f})
 	return {"entries": out, "stream": false}
+
+
+## The 25 in scene_007_low25.jyvw, or 0 for an original.
+static func low_level(file_name: String) -> int:
+	var base := file_name.get_file().get_basename()
+	var at := base.rfind("_low")
+	var num := base.substr(at + 4) if at >= 0 else ""
+	return int(num) if num.is_valid_int() else 0
 
 
 ## Every file in a folder joined end to end into one clip (see folder_entries for the
@@ -963,6 +1189,7 @@ static func load_folder(dir: String, progress := Callable()) -> JyvwFile:
 	for j in 18:
 		c_data.append(PackedByteArray())
 	var c_par := PackedInt32Array()
+	var c_bits := PackedByteArray()
 	var c_grp := []
 	for j in GROUP_FLOATS:
 		c_grp.append(PackedFloat32Array())
@@ -1038,6 +1265,7 @@ static func load_folder(dir: String, progress := Callable()) -> JyvwFile:
 			if par[i] >= 0:
 				par[i] += g_off
 		c_par.append_array(par)
+		c_bits.append_array(f.blob_bits)
 		var G := f.group_count
 		for j in GROUP_FLOATS:
 			var col := f.groups.slice(j * G, (j + 1) * G)
@@ -1078,6 +1306,8 @@ static func load_folder(dir: String, progress := Callable()) -> JyvwFile:
 	R._t0_rel = t0_rel
 	R._merge_light(keys)
 	R._init_fields()
+	R.blob_bits = c_bits
+	R._add_bits()
 	print("[jyvw] folder ready: %d files, %.2fs, %d blobs (%d clipped at the joins), %d groups%s in %d ms" %
 		[R.segments.size(), R.duration, N, clipped, g_off,
 		(", light track %d keys" % R.light_times.size()) if R.light_gw > 0 else "",

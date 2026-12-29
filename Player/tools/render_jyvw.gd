@@ -6,7 +6,8 @@ extends SceneTree
 ## godot --path . --script res://tools/render_jyvw.gd -- --in clip.jyvw --out out/frames \
 ##       --width 1280 --fps 60 --speed 0.25 [--start 0 --end 2]
 ##
-## Debug views: --view image|coverage|dominant|life, --outlines SIGMA, --centres, --arrows
+## Debug views: --view image|coverage|dominant|life|groups|bits, --outlines SIGMA, --centres, --arrows,
+##              --only-bits 4|8|16|32 (only the blobs with these colour bits)
 ## Zoom: --zoom 4 --centre 0.75,0.25 renders a quarter of the frame's width around that point
 ## Picture: --brightness B --contrast C --saturation S --lut file (.png gradient or LUT, .cube,
 ##          .tres) --grey --posterize LEVELS [--dither] (as the player's picture panel)
@@ -35,13 +36,15 @@ func _init() -> void:
 	var r := JyvwRenderer.new(rd, true)
 	r.tile_cap = int(args.get("tile-cap", "1024"))
 	# debug views: --view image|coverage|dominant|life, --outlines [1|2|3 sigma], --centres, --arrows
-	var views := {"image": 0, "coverage": 1, "dominant": 2, "life": 3}
+	var views := {"image": 0, "coverage": 1, "dominant": 2, "life": 3, "groups": 4, "bits": 5}
 	r.debug_mode = views.get(args.get("view", "image"), 0)
 	if args.has("outlines"):
 		r.debug_flags |= JyvwRenderer.FLAG_OUTLINES
 		r.ring_sigma = float(args["outlines"])
 	if args.has("centres"):
 		r.debug_flags |= JyvwRenderer.FLAG_CENTRES
+	if args.has("only-bits"):
+		r.debug_flags |= JyvwRenderer.only_bits_flags(JyvwFile.BITS.find(int(args["only-bits"])))
 	if args.has("arrows"):
 		r.debug_flags |= JyvwRenderer.FLAG_ARROWS
 	var err := r.setup(file)

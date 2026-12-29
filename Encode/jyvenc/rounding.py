@@ -151,13 +151,18 @@ def round_times(f, fine, cuts=None, gap=0.0):
     return f
 
 
-def round_values(rows, bounds, groups, sens, gsens, error_db, fine=None, timed=True, cuts=None, gap=0.0):
+def round_values(rows, bounds, groups, sens, gsens, error_db, fine=None, timed=True, cuts=None, gap=0.0, bits=None):
     """Round blobs and group tracks so all the rounding together stays about
     error_db (PSNR) away from the unrounded picture. fine: per-blob factor (N,) on the
-    step sizes, 1 = as measured, smaller = finer. Returns (rows, bounds, groups)."""
+    step sizes, 1 = as measured, smaller = finer. bits: colour bits per blob; colours stored as codes (under 16 bits) are
+    left as they are. Returns (rows, bounds, groups)."""
     device = rows.device
     f = _file_rows(rows, bounds)
     sens, gsens, g = sens.cpu(), gsens.cpu(), groups.detach().cpu().float().clone()
+    coded = None if bits is None else bits.cpu() < 16
+    if coded is not None:
+        sens = sens.clone()
+        sens[coded, 16:22] = 0.0
     used = int((sens > 0).sum()) + int((gsens > 0).sum())
     share = 10.0 ** (-error_db / 10.0) / max(1, used)             # squared error each value may add
     fine = torch.ones(f.shape[0]) if fine is None else fine.detach().cpu().float()
@@ -186,6 +191,8 @@ def round_values(rows, bounds, groups, sens, gsens, error_db, fine=None, timed=T
         elif c == F_WEIGHT:
             step = torch.minimum(step, 0.5 * f[:, c] + 1e-6)
         out[:, c] = _snap(f[:, c], _pow2(step * fine))
+    if coded is not None:
+        out[coded, 16:22] = f[coded, 16:22]
     for c in range(1, M.GD):                                      # c 0 is the reference time: kept exact
         if g.shape[0]:
             step = torch.sqrt(12 * share / gsens[:, c].clamp_min(1e-20)).clamp(1e-7, MAX_GROUP_STEP.get(c, 1e-2))
@@ -226,12 +233,14 @@ def compare(old, new, times, width, height, period=0.0, parent=None, max_window=
 
 
 def round_blobs(rows, bounds, times, width, height, error_db, period=0.0, parent=None, groups=None,
-                max_window=256, batch=BATCH, passes=6, log=None, cuts=None):
+                max_window=256, batch=BATCH, passes=6, log=None, cuts=None, bits=None, sens=None):
     """Round everything so the picture stays about error_db (PSNR) from the unrounded
     one, with no blob's own area much worse than that.
 
     times: the clip's frame times. cuts: the times no blob may reach across, if they
-    are known (see round_times). Returns (rows, bounds, groups, PSNR against the
+    are known (see round_times). bits: each blob's colour bits, if not all 16 (see
+    colour_bits.py; colours under 16 bits should already be snapped). sens: measure()'s
+    result, if there already is one. Returns (rows, bounds, groups, PSNR against the
     unrounded picture)."""
     rows, bounds = rows.detach(), bounds.detach()
     groups = torch.zeros(0, M.GD, device=rows.device) if groups is None else groups.detach()
@@ -240,15 +249,15 @@ def round_blobs(rows, bounds, times, width, height, error_db, period=0.0, parent
     gap = min((b - a for a, b in zip(times, times[1:])), default=0.0)
     times = with_midpoints(times)
     batch = max(1, min(BATCH, batch))
-    if log:
+    if log and sens is None:
         log(f"[round] measuring how finely each value has to be stored ({rows.shape[0]} blobs, {len(times)} instants)")
-    sens, gsens = measure(rows, bounds, times, width, height, period, parent, groups, max_window, batch)
+    sens, gsens = sens or measure(rows, bounds, times, width, height, period, parent, groups, max_window, batch)
     limit = 10.0 ** (-error_db / 10.0)
     fine = torch.ones(rows.shape[0], device=rows.device)
     best, last = None, None
     for _ in range(passes):
         new = round_values(rows, bounds, groups, sens, gsens, error_db, fine, timed=not period > 0,
-                           cuts=cuts, gap=gap)
+                           cuts=cuts, gap=gap, bits=bits)
         mse, local = compare((rows, bounds, groups), new, times, width, height, period, parent, max_window, batch)
         bad = (local > LOCAL * limit) & (fine > FINEST)
         n_bad = int(bad.sum())

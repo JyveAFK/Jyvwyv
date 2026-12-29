@@ -26,6 +26,7 @@ from PIL import Image
 
 from jyvenc import model as M
 from jyvenc import render as R
+from jyvenc import colour_bits as CB
 from jyvenc import io as SIO
 from jyvenc import light as LT
 from jyvenc import prep
@@ -2341,9 +2342,11 @@ class Encoder:
     def round_for_file(self, rows, bounds, parent, groups, ids, origin=0.0):
         """--rounding: round what goes into a file so the rounding error stays that far
         below the encode's own error in frames ids. rows and groups are in the file's
-        own time, which starts at origin. Returns (rows, bounds, groups)."""
-        if self.a.rounding <= 0 or self.a.full or rows.shape[0] == 0:
-            return rows, bounds, groups
+        own time, which starts at origin. --colour-bits: also picks each blob's colour
+        precision. Returns (rows, bounds, groups, colour bits or None)."""
+        rounding = self.a.rounding if not self.a.full else 0
+        if (rounding <= 0 and self.a.colour_bits == "16") or rows.shape[0] == 0:
+            return rows, bounds, groups, None
         origin = 0.0 if self.still else origin
         vals = []
         with torch.no_grad():
@@ -2353,14 +2356,27 @@ class Encoder:
                                   self.W, self.H, max_window=self.a.max_window)
                 vals.append(psnr(float(((img - self.target(i)) ** 2).mean())))
         own = sum(vals) / len(vals)
-        aim = min(max(own + self.a.rounding, ROUND_AIM[0]), ROUND_AIM[1])
+        aim = min(max(own + (rounding if rounding > 0 else 15.0), ROUND_AIM[0]), ROUND_AIM[1])
         # with --poses one drawing takes over from another at every hard start and end;
         # otherwise only the scene cuts have to stay exact
         cuts = None if self.poses_on else sorted({t - origin for scene in self.scene_index for t in scene})
-        out = RND.round_blobs(rows, bounds, [self.frame_time(i) - origin for i in ids], self.W, self.H, aim,
+        times = [self.frame_time(i) - origin for i in ids]
+        bits, sens = None, None
+        if self.a.colour_bits == "mixed":
+            sens = RND.measure(rows, bounds, RND.with_midpoints(times), self.W, self.H, self.period, parent, groups,
+                               self.a.max_window, max(1, min(RND.BATCH, self.a.batch)))
+            bits = CB.choose(rows, bounds, sens[0], aim, self.period)
+        elif self.a.colour_bits != "16":
+            bits = torch.full((rows.shape[0],), int(self.a.colour_bits), device=rows.device)
+        if bits is not None:
+            rows = CB.snap(rows, bounds, bits, self.period)
+            log(f"[colour] blobs per colour precision: {CB.describe(bits)}")
+        if rounding <= 0:
+            return rows, bounds, groups, bits
+        out = RND.round_blobs(rows, bounds, times, self.W, self.H, aim,
                               period=self.period, parent=parent, groups=groups, max_window=self.a.max_window,
-                              batch=self.a.batch, log=log, cuts=cuts)
-        return out[:3]
+                              batch=self.a.batch, log=log, cuts=cuts, bits=bits, sens=sens)
+        return (*out[:3], bits)
 
     def export_rows(self, rows, bounds):
         """Blob rows and bounds as they go into a file: negligible motion snapped to
@@ -2556,11 +2572,11 @@ class SceneFolder:
         lt = LT.shift(lt, -origin) if lt is not None else None
         f0, f1 = self.local[k]
         ids = list(range(f0, f1 + 1))
-        rows, bounds, groups = enc.round_for_file(rows, bounds, parent, groups, ids, origin)
+        rows, bounds, groups, bits = enc.round_for_file(rows, bounds, parent, groups, ids, origin)
         size, _ = SIO.save(path, rows, bounds, self.fr.src_w, self.fr.src_h, enc.aspect,
                            0.0 if enc.still else self.fr.fps, e["length"], compact=not self.a.full,
                            loop=enc.period > 0, parent=parent, groups=groups, light=lt,
-                           grey=self.a.grey, matte=self.fr.matte)
+                           grey=self.a.grey, matte=self.fr.matte, bits=bits)
         # quality exactly as a player sees the scene file
         d = SIO.load_jyvw(path)
         dev = enc.dev
@@ -2745,6 +2761,9 @@ def build_parser():
     g.add_argument("--rounding", type=float, default=15.0, help="smaller files: round every stored value only as "
                    "finely as the picture needs, keeping the rounding error this many dB below the encode's own "
                    "error. Higher = closer to the unrounded blobs, bigger file; 0 = off")
+    g.add_argument("--colour-bits", default="16", choices=["16", "8", "4", "32", "mixed"], help="bits per colour value "
+                   "in the file: the same for every blob, or mixed = 4, 8 or 16 for each blob, as few as the picture "
+                   "allows. Anything but 16 needs players that read version 4 files")
     g.add_argument("--full", action="store_true", help="store blobs at full 32-bit precision (96 instead of 60 bytes each; compact is visually identical)")
     g.add_argument("--log-every", type=int, default=50)
     g.add_argument("--preview-every", type=int, default=0, help="save target|render PNGs every N iterations (0 = only at the end)")
@@ -2940,12 +2959,12 @@ def main():
     rows, bounds = enc.all_rows()
     duration = 0.0 if enc.still else fr.duration
     lt = enc.fit_light(rows, bounds, enc.all_parents(), enc.P.groups) if enc.flash_store else None
-    rows, bounds, groups = enc.round_for_file(rows, bounds, enc.all_parents(), enc.P.groups.detach(),
-                                              list(range(len(fr.times))))
+    rows, bounds, groups, bits = enc.round_for_file(rows, bounds, enc.all_parents(), enc.P.groups.detach(),
+                                                    list(range(len(fr.times))))
     size, raw_size = SIO.save(a.output, rows, bounds, fr.src_w, fr.src_h, enc.aspect,
                               0.0 if enc.still else fr.fps, duration, compact=not a.full,
                               loop=enc.period > 0, parent=enc.all_parents(), groups=groups, light=lt,
-                              grey=a.grey, matte=fr.matte)
+                              grey=a.grey, matte=fr.matte, bits=bits)
     n_members = int((enc.all_parents() >= 0).sum())
     log(f"[save] {a.output}: {rows.shape[0]} blobs ({n_members} in groups), {size / 1024:.1f} KiB "
         f"(compressed from {raw_size / 1024:.1f} KiB)"
