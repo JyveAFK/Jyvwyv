@@ -25,10 +25,10 @@ layout(push_constant, std430) uniform Params {
 	uint tiles_x;
 	uint cap;
 	vec4 background;   // shown where no blob has any weight
-	uint mode;         // 0 image, 1 coverage, 2 dominant blob, 3 life stage, 4 groups
+	uint mode;         // 0 image, 1 coverage, 2 dominant blob, 3 life stage, 4 groups, 5 colour bits
 	uint flags;        // 1 outlines, 2 centres, 4 arrows, 8 write pick buffer,
 	                   // 16 outline in blob colour, 32 outline in unique colour,
-	                   // 64 outline in group colour
+	                   // 64 outline in group colour, 0xF00 some blobs hidden (drawn as black)
 	uint selected;     // highlighted blob id (0xFFFFFFFF = none)
 	float ring_k;      // outline radius in sigmas
 	float arrow_secs;  // motion arrow length in seconds
@@ -133,6 +133,12 @@ vec3 life_colour(float x) {
 	return x < 0.0 ? mix(vec3(1.0), vec3(0.1, 0.9, 0.2), k) : mix(vec3(1.0), vec3(1.0, 0.15, 0.1), k);
 }
 
+// colour bits in the file: 4 = orange, 8 = green, 16 = blue, 32 = pink
+vec3 bits_colour(float k) {
+	return k < 0.5 ? vec3(1.0, 0.55, 0.1) : k < 1.5 ? vec3(0.25, 0.85, 0.35)
+	     : k < 2.5 ? vec3(0.3, 0.55, 1.0) : vec3(1.0, 0.35, 0.85);
+}
+
 void main() {
 	uint tile = gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x;
 	uint n = min(counts.c[tile], pc.cap);
@@ -147,6 +153,7 @@ void main() {
 	float best_g = 0.0;
 	uint best_id = NONE;
 	float best_group = -1.0;
+	float best_bits = 0.0;
 	float ring_a = 0.0;
 	vec3 ring_c = vec3(1.0);
 	float sel_a = 0.0;
@@ -171,17 +178,20 @@ void main() {
 			float q = a.z * d.x * d.x + 2.0 * a.w * d.x * d.y + b.x * d.y * d.y;
 			if (q < CUTOFF2) {
 				float g = b.y * exp(-0.5 * q);
+				bool hidden = sh3[k].z > 0.5;
+				if (hidden && pc.mode == 1u) continue;     // coverage: only the blobs shown
 				acc += vec4(sh2[k].rgb * g, g);
-				if (debug) {
+				if (debug && !hidden) {
 					life_acc += life_colour(b.z) * g;
 					if (g > best_g) {
 						best_g = g;
 						best_id = floatBitsToUint(b.w);
 						best_group = sh2[k].w;
+						best_bits = sh3[k].w;
 					}
 				}
 			}
-			if (!debug) continue;
+			if (!debug || sh3[k].z > 0.5) continue;
 			uint id = floatBitsToUint(b.w);
 			float vis = clamp(b.y * 3.0, 0.2, 1.0);   // overlays fade with the blob's weight
 			bool is_sel = id == pc.selected;
@@ -221,7 +231,7 @@ void main() {
 	float cover = clamp(acc.a * 1e4, 0.0, 1.0);
 	vec3 img = mix(pc.background.rgb, acc.rgb / (acc.a + 1e-6), cover);
 	vec3 rgb = img;
-	if (pc.mode == 0u && pc.light_on > 0.5) {
+	if (pc.mode == 0u && pc.light_on > 0.5 && (pc.flags & 0xF00u) == 0u) {
 		vec2 uv = (vec2(p) + 0.5) / vec2(float(pc.img_w), float(pc.img_h));
 		rgb = apply_light(img, pc.view.xy + uv * pc.view.z);   // the light grid spans the whole frame
 	}
@@ -237,6 +247,9 @@ void main() {
 	} else if (pc.mode == 4u) {
 		float lum = dot(img, vec3(0.299, 0.587, 0.114));
 		rgb = best_id == NONE ? pc.background.rgb : group_colour(best_group) * (0.35 + 0.65 * lum);
+	} else if (pc.mode == 5u) {
+		float lum = dot(img, vec3(0.299, 0.587, 0.114));
+		rgb = best_id == NONE ? pc.background.rgb : bits_colour(best_bits) * (0.35 + 0.65 * lum);
 	} else if (pc.mode == 3u) {
 		float lum = dot(img, vec3(0.299, 0.587, 0.114));
 		rgb = mix(pc.background.rgb, life_acc / (acc.a + 1e-6), cover) * (0.3 + 0.7 * lum);

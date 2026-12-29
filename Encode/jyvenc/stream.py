@@ -129,7 +129,8 @@ def split(path, out_dir, min_part=1.0, max_part=4.0, b64=False, title="", log=pr
         lt = L.shift(lt, -origin) if lt is not None else None
         size, _ = SIO.save(fpath, r, bb, d["src_w"], d["src_h"], d["aspect"], fps, length,
                            compact=d["compact"], loop=bool(d["loop"]), parent=parent[idx], groups=g, light=lt,
-                           grey=bool(d.get("grey")), matte=d.get("matte"))
+                           grey=bool(d.get("grey")), matte=d.get("matte"),
+                           bits=d["bits"][idx] if d["bits"] is not None else None)
         if b64:
             raw = open(fpath, "rb").read()
             os.remove(fpath)
@@ -182,7 +183,7 @@ def load_stream(folder):
         man = json.load(fh)
     if man.get("format") != MANIFEST_FORMAT:
         raise ValueError(f"{folder}/manifest.json is not a JyveWyve stream manifest")
-    rows, bounds, par, grp, lights = [], [], [], [], []
+    rows, bounds, par, grp, lights, bits = [], [], [], [], [], []
     g_off = 0
     first = None
     for e in man["parts"]:
@@ -200,10 +201,10 @@ def load_stream(folder):
         p = d["parent"].clone()
         p = torch.where(p >= 0, p + g_off, p)
         g_off += g.shape[0]
-        rows.append(r); bounds.append(b); par.append(p); grp.append(g)
+        rows.append(r); bounds.append(b); par.append(p); grp.append(g); bits.append(d["bits"])
     groups = torch.cat(grp) if any(x.shape[0] for x in grp) else torch.zeros(0, M.GD)
     return dict(rows=torch.cat(rows), bounds=torch.cat(bounds), parent=torch.cat(par), groups=groups,
                 src_w=first["src_w"], src_h=first["src_h"], aspect=first["aspect"], fps=man["fps"],
                 duration=man["duration"], compact=first["compact"], loop=bool(man["loop"]),
                 period=man["duration"] if man["loop"] else 0.0, version=3, light=L.merge(lights),
-                grey=bool(first.get("grey")), matte=first.get("matte"))
+                grey=bool(first.get("grey")), matte=first.get("matte"), bits=SIO.join_bits(bits, rows))

@@ -12,7 +12,8 @@ extends Control
 ## correction, greyscale, posterise).
 ## Zoom: Ctrl+wheel (at the cursor) or + / -, middle- or right-drag pans, Z resets. The zoomed
 ## part is rendered at full resolution, not magnified.
-## Debug (D): P hides the panel (the debug view stays), M cycle view, O outlines,
+## Debug (D): P hides the panel (the debug view stays), M cycle view, B show only the
+## 4 / 8 / 16 / 32-bit blobs, O outlines,
 ## click the image to inspect a blob, Esc clear selection.
 ## Editing (debug panel open): click selects a blob, Shift+drag box-selects the blobs whose
 ## centres are inside, Shift+click adds or removes one blob, Del deletes the selection, Alt+wheel
@@ -80,6 +81,7 @@ var _box_to := Vector2(-1, -1)
 var _dicDrawn := {}                              ## what the picture on screen was drawn from
 var _intFramesToDraw := 0                        ## frames still to draw after the last change
 var _bolStatsOld := true                         ## drawn since the HUD's numbers were read
+var _bits_text := ""                             ## how many blobs have 4, 8, 16, 32-bit colours
 var _message := ""
 var _message_time := 0.0
 
@@ -214,6 +216,7 @@ func _install(f: JyvwFile, path: String) -> void:
 	time = 0.0
 	zoom = 1.0
 	view_centre = Vector2(0.5, f.aspect * 0.5)
+	_bits_text = f.bits_text()
 	_debug.set_file(file)
 	renderer = JyvwRenderer.new(RenderingServer.get_rendering_device())
 	renderer.tile_cap = tile_cap
@@ -537,6 +540,8 @@ func _update_hud() -> void:
 	lines.append("blobs %d live / %d total   busiest tile %d / %d%s" % [
 		_stats.live, file.count, _stats.max_tile, tile_cap,
 		"   OVERFLOW %d (raise tile_cap)" % _stats.overflow if _stats.overflow > 0 else ""])
+	if file.version == 4 or not _bits_text.begins_with("16-bit"):
+		lines.append("colours: " + _bits_text)
 	if not file.segments.is_empty():
 		var k := file.segment_at(time)
 		var sg: Dictionary = file.segments[k]
@@ -624,6 +629,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_M:
 				if _debug.visible:
 					_debug.cycle_mode()
+			KEY_B:
+				if _debug.visible:
+					_debug.cycle_bits()
 			KEY_O:
 				if _debug.visible:
 					_debug.toggle_outlines()

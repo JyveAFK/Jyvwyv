@@ -5,7 +5,7 @@
     python tools/gpu_test.py --video clip.mp4                 # also encode 2 s of your own clip
     python tools/gpu_test.py --compare old_results.txt        # and show what changed since then
 
-Makes its own short clips, runs encode.py, shrink.py, play.py and check_gpu.py on
+Makes its own short clips, runs encode.py, shrink.py, lowdetail.py, play.py and check_gpu.py on
 them right through to a saved file, and measures time, GPU memory, blobs, file size
 and quality (shrink.py's is against the file it started from). A step that crashes is reported and the rest still run. Everything
 worth sending is in the results file (--out, gpu_test_results.txt by default).
@@ -96,6 +96,12 @@ def make_steps(clips, work, videos, quick):
     video = scenes("video")[1]
     steps.append(("shrink", "shrink.py, half the blobs", "shrink.py",
                   [video, out("small.jyvw"), "--keep", "0.5", "--refit", "20" if quick else "300"], out("small.jyvw")))
+    steps.append(("bits", "shrink.py --colour-bits mixed", "shrink.py",
+                  [video, out("bits.jyvw"), "--colour-bits", "mixed", "--refit", "20" if quick else "300"], out("bits.jyvw")))
+    effort = ["--effort", "2" if quick else "20"]
+    steps.append(("lowtest", "lowdetail.py --test, 1 s", "lowdetail.py", [video, "--test", "--levels", "50,25", *effort], None))
+    steps.append(("low", "lowdetail.py, 50% and 25%", "lowdetail.py", [video, "--levels", "50,25", "--redo", *effort],
+                  video.replace(".jyvw", "_low25.jyvw")))
     steps.append(("play", "play.py to mp4", "play.py", [video, out("played.mp4"), "--width", "640"], out("played.mp4")))
     steps.append(("renderers", "check_gpu.py", os.path.join("tools", "check_gpu.py"), [video], None))
     return steps

@@ -14,11 +14,13 @@ reference player and tools.
 analyze.py  video / GIF  ->  suggested encode.py settings        (quick: samples the video)
 encode.py   video / GIF / image / folder of images  ->  .jyvw   (slow: fits blobs by optimisation)
 shrink.py   .jyvw  ->  smaller .jyvw                             (no source video needed)
+lowdetail.py .jyvw or scene folder  ->  low-detail versions beside it (no source video needed)
 play.py     .jyvw  ->  mp4 / png / frame folder                  (reference player, any res/fps/speed)
 assemble.py scene files  ->  one .jyvw                            (joins scenes end to end)
 stream.py   .jyvw  ->  short parts + manifest.json               (for streaming to the web player)
 jyvenc/     model.py (blob maths), render.py (renderer), io.py (frame loading + file format),
-            prep.py, light.py, analyze.py, assemble.py, stream.py (see ../CODEMAP.md)
+            prep.py, light.py, analyze.py, assemble.py, stream.py, rounding.py,
+            colour_bits.py, lowdetail.py (see ../CODEMAP.md)
 tools/      eval_jyvw.py      quality per second vs the source, incl. dark areas
             check_gpu.py / compare_devices.py   renderer and GPU-vs-CPU checks
             gpu_test.py       tests and times everything on your GPU, one results file
@@ -948,6 +950,7 @@ Fewer blobs is still the main lever. In the encoder:
 | Setting | Effect |
 |---|---|
 | `--max-prims` lower | fewer blobs alive at once: the main size control |
+| `--colour-bits mixed` (default 16) | 4, 8 or 16-bit colours for each blob, as few as the picture allows (see below) |
 | `--rounding` lower (default 15) | coarser rounding: how many dB the rounding error stays below the encode's own error; 0 = off |
 | `--spawn-count` lower, `--spawn-every` higher | blobs are added more slowly |
 | `--min-size` higher, `--blur`, `--error-floor` higher | less fine detail to chase |
@@ -972,11 +975,53 @@ the width the file was fitted at, so small blobs are measured properly;
 `--rounding` sets how close to stay (dB, 0 = off).
 
 `--target-kb` is measured before compression, so the file comes out at or under
-it. `shrink.py` keeps the most important blobs (weight x area x time on screen).
-With `--refit` it then re-optimises them to reproduce the original file's
-frames, so the big file stands in for the source video. On the test clip, half
-the blobs scored 21.9 dB without refit and 24.6 dB with it, against 25.4 dB for
-the full file. Looping files stay looping.
+it. `shrink.py` drops the blobs the picture misses least: it takes each one away
+on its own and measures how much worse the picture gets. With `--refit` it does this in
+four rounds. After each, the remaining blobs grow a little if that hides the gaps, and
+are re-optimised to reproduce the original file's frames, so the big file stands in for
+the source video. Looping files stay looping.
+
+### Colour bits
+
+A blob's colour normally takes 16 bits per value. `--colour-bits 8` or `4` (in `encode.py`,
+`shrink.py` and `lowdetail.py`) stores it more coarsely, and `mixed` picks 4, 8 or 16 for each
+blob. It measures how much each blob's colour shows in the picture: a big blob on a plain
+sky keeps 8 or 16 bits, and small ones that overlap others drop to 4. One file can hold all
+of them. Neighbouring blobs still blend smoothly, as the players draw in full precision.
+
+Colours are a small part of a rounded file, so expect modest savings: in tests, 4-bit for
+every blob took 3 to 11% off, and mixed up to 10% while staying much closer to the original.
+Dropping blobs saves far more. Files with anything but 16-bit colours are version 4 files,
+which players from before this option can't open. In the players' debug view, **Colour bits**
+shows which blobs got what.
+
+### Low-detail versions
+
+`lowdetail.py` writes smaller versions of a file, or of every scene in a folder, beside the
+originals, for slow connections and slow machines:
+
+```
+python lowdetail.py film_scenes/ --test              # try settings on short samples, recommend some
+python lowdetail.py film_scenes/ --use-test          # make the files, as recommended for each scene
+python lowdetail.py film_scenes/ --levels 50,25,10   # or choose the levels yourself
+```
+
+`scene_007.jyvw` gets `scene_007_low50.jyvw`, `scene_007_low25.jyvw` and so on. The number is
+the size aimed for in percent of the original, so lower means smaller. If rounding and fewer
+colour bits already bring a file under a level, no blobs are dropped for it.
+
+`--test` takes a second from the middle of each file (at most 12 files of a folder,
+`--max-files`), makes it at 50, 25, 10 and 5%, and stores each in 16, 8, 4-bit and mixed
+colours. It prints size, dB and SSIM against the original, calls each level close, soft or
+rough, and suggests settings per file. A `lowdetail_test` folder gets the same table and a picture per
+file with everything side by side. `--test` changes none of your files.
+
+`--effort` (default 20) sets how long the blobs are refitted. A run that was stopped carries on where it left off:
+levels that are already there are skipped unless the original is newer (`--redo` makes them again).
+
+The `.jyvwlist` file it writes (JSON, named after the folder or file) lists every original in
+playing order with its length and size, and each version's `level`, `file`, `bytes`, `blobs`,
+`bits` (blobs per colour precision), `db` and `ssim`.
 
 ---
 
@@ -1036,7 +1081,7 @@ the full file. Looping files stay looping.
   python tools/gpu_test.py --out after.txt --compare before.txt
   ```
   Encodes its own short clips with different options right through to a saved file,
-  then shrinks, plays and checks one. The results file has time, speed, GPU memory,
+  then shrinks one, makes low-detail versions of it, plays it and checks it. The results file has time, speed, GPU memory,
   blobs, file size and quality per step, and the error if one stops. Add
   `--video clip.mp4` to include 2 s of your own clip, or `--quick` to only look for crashes.
 - **Godot debug view (press D in the player):** coverage, dominant-blob and
@@ -1075,7 +1120,10 @@ Group members store their centre, motion and angle relative to their group's
 track; the track (position, velocity, acceleration, rotation, spin around its
 own reference time) is added on top: `world = track_pos(t) + rotate(track_angle(t), local_centre(t))`.
 
-The format (version 3) is documented at the top of `jyvenc/io.py`: a 52-byte
+Files with 4- or 8-bit colours are version 4: the header also says how many blobs have 4, 8,
+16 and 32-bit colours, and the blobs are stored in that order, so none needs a tag of its own.
+
+The format is documented at the top of `jyvenc/io.py`: a 52-byte
 header (flags: 1 compact, 2 loop, 4 light track, 8 greyscale, 16 matte/bars), then a compressed block storing each value as its own column (start
 times as exact 0.1 ms steps, each relative to the previous blob), the group each
 blob follows, and the group tracks.

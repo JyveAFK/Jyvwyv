@@ -132,7 +132,8 @@ def read_playlist(path):
 # joining
 
 def _unroll_loop(rows, parent, groups, period, lo, hi):
-    """Turn a looping clip's blobs into non-looping copies covering [lo, hi]."""
+    """Turn a looping clip's blobs into non-looping copies covering [lo, hi].
+    Returns (rows, bounds, parent, groups, which blob each copy came from)."""
     P = period
     t0s = rows[:, M.T0].tolist()
     sts = rows[:, M.LOG_ST].exp().tolist()
@@ -186,7 +187,7 @@ def _unroll_loop(rows, parent, groups, period, lo, hi):
     bounds = torch.tensor(keep_b, dtype=torch.float32).reshape(-1, 3)
     par = torch.tensor(keep_p, dtype=torch.long)
     grp = torch.stack(new_groups) if new_groups else torch.zeros(0, M.GD)
-    return out, bounds, par, grp
+    return out, bounds, par, grp, idx
 
 
 def assemble(entries, out_path, compact=True, log=print):
@@ -218,7 +219,7 @@ def assemble(entries, out_path, compact=True, log=print):
             f"{first['fps']:.3f} for frame stepping (playback time is continuous either way)")
 
     single_loop = len(loaded) == 1 and first["loop"]
-    all_rows, all_bounds, all_par, all_groups, all_light = [], [], [], [], []
+    all_rows, all_bounds, all_par, all_groups, all_light, all_bits = [], [], [], [], [], []
     g_off = 0
     t_off = 0.0
     table = []
@@ -228,10 +229,11 @@ def assemble(entries, out_path, compact=True, log=print):
         last = k == len(loaded) - 1
         lo, hi = -h, (dur if last else dur - h)              # this input's slot, in its own time
         rows, bounds = d["rows"].clone(), d["bounds"].clone()
-        parent, groups = d["parent"].clone(), d["groups"].clone()
+        parent, groups, bits = d["parent"].clone(), d["groups"].clone(), d["bits"]
         if d["loop"] and not single_loop:
             n_before = rows.shape[0]
-            rows, bounds, parent, groups = _unroll_loop(rows, parent, groups, dur, lo, hi)
+            rows, bounds, parent, groups, came_from = _unroll_loop(rows, parent, groups, dur, lo, hi)
+            bits = bits[came_from] if bits is not None else None
             log(f"  [loop] {label}: unrolled {n_before} looping blobs into {rows.shape[0]} "
                 f"(exactly as it loops)")
         elif not single_loop:
@@ -240,6 +242,7 @@ def assemble(entries, out_path, compact=True, log=print):
             bounds[:, 1] = bounds[:, 1].clamp(max=hi)
             ok = bounds[:, 0] <= bounds[:, 1]
             rows, bounds, parent = rows[ok], bounds[ok], parent[ok]
+            bits = bits[ok] if bits is not None else None
         rows[:, M.T0] += t_off
         if not single_loop:
             bounds[:, 0:2] += t_off
@@ -253,6 +256,7 @@ def assemble(entries, out_path, compact=True, log=print):
         all_rows.append(rows)
         all_bounds.append(bounds)
         all_par.append(parent)
+        all_bits.append(bits)
         all_groups.append(groups)
         table.append(dict(label=label, start=t_off, length=dur, blobs=int(rows.shape[0])))
         g_off += groups.shape[0]
@@ -265,7 +269,8 @@ def assemble(entries, out_path, compact=True, log=print):
     size, raw = SIO.save(out_path, rows, bounds, first["src_w"], first["src_h"], first["aspect"],
                          first["fps"], t_off, compact=compact, loop=single_loop,
                          parent=parent, groups=groups, light=L.merge(all_light),
-                         grey=all(d.get("grey") for d in loaded), matte=first.get("matte"))
+                         grey=all(d.get("grey") for d in loaded), matte=first.get("matte"),
+                         bits=SIO.join_bits(all_bits, all_rows))
     return dict(path=out_path, blobs=int(rows.shape[0]), duration=t_off, size=size, raw=raw,
                 table=table, loop=single_loop)
 

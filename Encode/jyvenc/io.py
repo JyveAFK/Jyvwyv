@@ -1,6 +1,6 @@
 """Frame loading and the .jyvw (JyveWyve) file format.
 
-Version 3 (written by this version), little endian:
+Version 3 (what the encoder writes unless it is asked for fewer colour bits), little endian:
 
   Header, 52 bytes:
     char[4]  magic "JYVW"
@@ -40,6 +40,25 @@ Version 3 (written by this version), little endian:
              f32[K * gh * gw * 6] grids (row by row; gain r g b, offset r g b).
              Players without it simply show the blobs.
 
+Version 4 (--colour-bits: blobs whose colour takes 4, 8, 16 or 32 bits, mixed in one
+file; see colour_bits.py) is version 3 with these changes:
+  Header, 68 bytes: the same 52, then u32 x 4, how many blobs have 4, 8, 16 and 32-bit
+    colours. They add up to N.
+  Blobs are ordered by colour bits first (all 4-bit ones, then 8, 16, 32), then as in
+    version 3, so a blob's place in the file says which precision it has.
+  The six colour columns move from the middle to just before the parent column, and are
+    stored per precision, for each one that has blobs (n of them):
+      colour r, g, b, then colour rate r, g, b (greyscale: r only), each
+        4-bit:   u8[(n + 1) / 2], two codes per byte, the first blob in the low half
+        8-bit:   u8[n] codes
+        16-bit:  f16[n], 32-bit: f32[n], logits as in version 3
+    Code to value (top = 2^bits - 1, mid = 2^(bits-1) - 1):
+      c = clamp(code / top, 0.001, 0.999),  colour logit = ln(c / (1 - c))
+      k = (code - mid) / mid,  colour rate = 8 * k * |k| / reach
+      reach = min(3 * exp(log_st), max(dur - peak, peak)) with dur = t_end - t_start and
+        peak = t0 - t_start; looping clips: min(3 * exp(log_st), duration / 2);
+        then clamped to 0.001 .. 1000 s
+
 Older files still load: version 2 (records, magic "JYVW") and legacy ".stsp"
 (magic "STSP", version 1). Their record layout (24 values per blob):
     0 t_start   1 t_end   2 t0   3 log_st   4-5 mu   6-7 vel   8-9 acc
@@ -54,6 +73,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from . import colour_bits as CB
 from . import model as M
 
 FLOATS = 24
@@ -530,6 +550,8 @@ COMPACT_F16 = [3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
 V3_BLOB_BYTES = {True: 64, False: 100}   # uncompressed bytes per blob (compact, full)
 TICKS = 10000.0           # v3 start-time resolution: 0.1 ms
 HEADER_V3 = 52
+HEADER_V4 = 68
+COLOUR_FIELDS = (16, 17, 18, 19, 20, 21)
 
 
 def _compress(raw):
@@ -563,8 +585,9 @@ def compact_groups(parent, groups):
 
 
 def save(path, rows, bounds, src_w, src_h, aspect, fps, duration, compact=True, loop=False,
-         parent=None, groups=None, light=None, grey=False, matte=None):
-    """Write a version-3 .jyvw file. Returns (stored bytes, uncompressed bytes)."""
+         parent=None, groups=None, light=None, grey=False, matte=None, bits=None):
+    """Write a .jyvw file: version 3, or version 4 when bits (N,) gives blobs a colour
+    precision other than 16. Returns (stored bytes, uncompressed bytes)."""
     rows = rows.detach().cpu().float()
     bounds = bounds.detach().cpu().float()
     n = rows.shape[0]
@@ -573,13 +596,16 @@ def save(path, rows, bounds, src_w, src_h, aspect, fps, duration, compact=True, 
     groups = groups.detach().cpu().float() if groups is not None else torch.zeros(0, M.GD)
     parent, groups = compact_groups(parent, groups)
     f = to_file_rows(rows, bounds)
+    bits = bits.detach().cpu().long() if bits is not None else torch.full((n,), 16, dtype=torch.long)
+    mixed = bool((bits != 16).any())
     # blobs of the same group sit together (their zero own-motion values then
     # compress better), ordered by start time within each group, and left to right
     # where blobs start together (stills, loops, cuts), so neighbours share digits
     ticks = np.round(np.clip(f[:, 0].numpy().astype(np.float64), -10.0, max(duration, 0.0) + 10.0) * TICKS)
-    order = torch.from_numpy(np.lexsort((f[:, 4].numpy(), ticks, parent.numpy())))
+    order = torch.from_numpy(np.lexsort((f[:, 4].numpy(), ticks, parent.numpy(), bits.numpy())))
     f = f[order].numpy().astype(np.float64)
     parent = parent[order].numpy()
+    bits = bits[order].numpy()
 
     lo, hi = -10.0, max(duration, 0.0) + 10.0
     t_start = np.clip(f[:, 0], lo, hi)
@@ -599,7 +625,7 @@ def save(path, rows, bounds, src_w, src_h, aspect, fps, duration, compact=True, 
         f[:, 16] = f[:, 16:19].mean(1)
         f[:, 19] = f[:, 19:22].mean(1)
     for k in COMPACT_F16:
-        if grey and k in GREY_DROP:
+        if (grey and k in GREY_DROP) or (mixed and k in COLOUR_FIELDS):
             continue
         v = f[:, k]
         if compact:
@@ -608,6 +634,8 @@ def save(path, rows, bounds, src_w, src_h, aspect, fps, duration, compact=True, 
         else:
             col = v.astype("<f4")
         cols.append(col.tobytes())
+    if mixed:
+        cols += _pack_colours(f, t_start_q, t_end, bits, compact, grey, duration if loop else 0.0)
     cols.append(parent.astype("<i4").tobytes())
     g = groups.numpy().astype("<f4")
     for k in range(M.GD):
@@ -623,15 +651,75 @@ def save(path, rows, bounds, src_w, src_h, aspect, fps, duration, compact=True, 
         | (FLAG_GREY if grey else 0) | (FLAG_MATTE if matte else 0)
     with open(path, "wb") as fh:
         fh.write(b"JYVW")
-        fh.write(struct.pack("<IIIIfffIIIII", 3, flags, src_w, src_h, aspect, fps, duration,
+        fh.write(struct.pack("<IIIIfffIIIII", 4 if mixed else 3, flags, src_w, src_h, aspect, fps, duration,
                              n, groups.shape[0], method, len(data), len(raw)))
+        if mixed:
+            fh.write(struct.pack("<IIII", *(int((bits == b).sum()) for b in CB.BITS)))
         fh.write(data)
-    return len(data) + HEADER_V3, len(raw) + HEADER_V3
+    head = HEADER_V4 if mixed else HEADER_V3
+    return len(data) + head, len(raw) + head
+
+
+def _pack_colours(f, t_start, t_end, bits, compact, grey, period):
+    """The colour columns of a version 4 file. f: file rows in file order."""
+    ch = 1 if grey else 3
+    cols = []
+    # the timing as a player will read it, since the drift codes depend on it
+    dur = torch.from_numpy((t_end - t_start).astype("<f4"))
+    peak = torch.from_numpy((f[:, 2] - t_start).astype("<f4"))
+    log_st = torch.from_numpy(f[:, 3].astype("<f2" if compact else "<f4").astype("<f4"))
+    for b in CB.BITS:
+        i = np.flatnonzero(bits == b)
+        if i.size == 0:
+            continue
+        col, rate = f[i, 16:16 + ch], f[i, 19:19 + ch]
+        if b >= 16:
+            both = np.concatenate([col, rate], 1)
+            both = np.clip(both, -65000, 65000).astype("<f2") if b == 16 else both.astype("<f4")
+        else:
+            c, d = CB.to_codes(torch.from_numpy(col).float(), torch.from_numpy(rate).float(),
+                               dur[i], peak[i], log_st[i], b, period)
+            both = torch.cat([c, d], 1).numpy().astype(np.uint8)
+        for k in range(both.shape[1]):
+            v = np.ascontiguousarray(both[:, k])
+            if b == 4:
+                v = np.append(v, np.zeros(v.size & 1, np.uint8))
+                v = v[0::2] | (v[1::2] << 4)
+            cols.append(v.tobytes())
+    return cols
+
+
+def _unpack_colours(f, take, counts, dur, peak, grey, period):
+    """Read the colour columns of a version 4 file into file rows f. Returns bits (N,)."""
+    ch = 1 if grey else 3
+    bits = np.repeat(np.array(CB.BITS), counts)
+    at = 0
+    for b, n in zip(CB.BITS, counts):
+        if n == 0:
+            continue
+        s = slice(at, at + n)
+        at += n
+        if b < 16:
+            reach = CB.reach_of(torch.from_numpy(dur[s].copy()), torch.from_numpy(peak[s].copy()),
+                                torch.from_numpy(f[s, 3].astype(np.float32)), period)
+        for k in [16 + c for c in range(ch)] + [19 + c for c in range(ch)]:
+            if b >= 16:
+                f[s, k] = take("<f2" if b == 16 else "<f4", n)
+                continue
+            if b == 4:
+                v = take(np.uint8, (n + 1) // 2)
+                v = np.stack([v & 15, v >> 4], 1).reshape(-1)[:n]
+            else:
+                v = take(np.uint8, n)
+            v = torch.from_numpy(v.astype(np.float32))
+            f[s, k] = (CB.decode_colour(v, b) if k < 19 else CB.decode_drift(v, b, reach)).numpy()
+    return torch.from_numpy(bits.astype(np.int64))
 
 
 def _load_v3(fh, path):
     (ver, flags, sw, sh, aspect, fps, dur, n, g, method, stored, raw_size) = \
         struct.unpack("<IIIIfffIIIII", fh.read(48))
+    counts = struct.unpack("<IIII", fh.read(16)) if ver == 4 else None
     raw = _decompress(fh.read(stored), method, raw_size)
     compact = bool(flags & FLAG_COMPACT)
     pos = 0
@@ -646,17 +734,21 @@ def _load_v3(fh, path):
     t_start = ticks / TICKS
     f = np.zeros((n, FLOATS), dtype=np.float64)
     f[:, 0] = t_start
-    f[:, 1] = t_start + take("<f4", n)
-    f[:, 2] = t_start + take("<f4", n)
+    dur_rel, t0_rel = take("<f4", n), take("<f4", n)
+    f[:, 1] = t_start + dur_rel
+    f[:, 2] = t_start + t0_rel
     f[:, 23] = take("<f4", n)
     f[:, 4] = take("<f4", n)
     f[:, 5] = take("<f4", n)
     pad = n + (n & 1)
     grey = bool(flags & FLAG_GREY)
     for k in COMPACT_F16:
-        if grey and k in GREY_DROP:
+        if (grey and k in GREY_DROP) or (counts and k in COLOUR_FIELDS):
             continue
         f[:, k] = take("<f2", pad)[:n] if compact else take("<f4", n)
+    bits = None
+    if counts:
+        bits = _unpack_colours(f, take, counts, dur_rel, t0_rel, grey, dur if flags & FLAG_LOOP else 0.0)
     if grey:
         f[:, 17] = f[:, 18] = f[:, 16]
         f[:, 20] = f[:, 21] = f[:, 19]
@@ -674,19 +766,28 @@ def _load_v3(fh, path):
         fw, fh, mx, my = np.frombuffer(raw, "<u4", 4, pos)
         matte = dict(full_w=int(fw), full_h=int(fh), x=int(mx), y=int(my))
     return dict(rows=rows, bounds=bounds, src_w=sw, src_h=sh, aspect=aspect, fps=fps, duration=dur,
-                compact=compact, loop=loop, period=dur if loop else 0.0, version=3,
+                compact=compact, loop=loop, period=dur if loop else 0.0, version=ver, bits=bits,
                 parent=parent, groups=torch.from_numpy(groups.astype(np.float32)), light=light,
                 grey=grey, matte=matte)
 
 
+def join_bits(bits, rows):
+    """The colour precisions of clips put together (each (N,) or None for 16-bit), or None."""
+    if all(b is None for b in bits):
+        return None
+    return torch.cat([b if b is not None else torch.full((r.shape[0],), 16, dtype=torch.long)
+                      for b, r in zip(bits, rows)])
+
+
 def load_jyvw(path):
-    """Load a .jyvw file (v3 or v2) or a legacy .stsp file."""
+    """Load a .jyvw file (v4, v3 or v2) or a legacy .stsp file. "bits" in the result: each
+    blob's colour precision (v4), or None."""
     with open(path, "rb") as fh:
         magic = fh.read(4)
         if magic == b"JYVW":
             ver = struct.unpack("<I", fh.read(4))[0]
             fh.seek(4)
-            if ver == 3:
+            if ver in (3, 4):
                 return _load_v3(fh, path)
             ver, flags, sw, sh, aspect, fps, dur, n, rb = struct.unpack("<IIIIfffII", fh.read(36))
             if ver != 2:
@@ -709,6 +810,6 @@ def load_jyvw(path):
     loop = bool(flags & FLAG_LOOP)
     return dict(rows=rows, bounds=bounds, src_w=sw, src_h=sh, aspect=aspect, fps=fps,
                 duration=dur, compact=bool(flags & FLAG_COMPACT), loop=loop,
-                period=dur if loop else 0.0, version=ver if magic == b"JYVW" else 1,
+                period=dur if loop else 0.0, version=ver if magic == b"JYVW" else 1, bits=None,
                 parent=torch.full((n,), -1, dtype=torch.long), groups=torch.zeros(0, M.GD), light=None,
                 grey=False, matte=None)
