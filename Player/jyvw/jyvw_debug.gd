@@ -37,6 +37,7 @@ var selection := {}              ## every selected blob id -> true (includes `se
 var delete_on_click := false     ## every click deletes the blob under it
 
 var _file: JyvwFile
+var _film: JyvwFilm              ## the folder _file is a scene of, or null
 var _hist := PackedInt32Array()
 var _hist_max := 1
 var _time := 0.0
@@ -265,19 +266,20 @@ func _refresh() -> void:
 
 # --- called by the player ----------------------------------------------------
 
-func set_file(f: JyvwFile) -> void:
+## A new file on screen; film: the folder it is a scene of, whose timeline is shown then.
+func set_file(f: JyvwFile, film: JyvwFilm = null) -> void:
 	_file = f
+	_film = film
 	_update_edit_status("Shift+drag over stray blobs, then Del.")
-	_hist = f.live_histogram(TIMELINE_BINS)
 	if _bits_opt:
 		var n := f.bits_counts()
 		for k in n.size():
 			_bits_opt.set_item_text(k + 1, "Only %d-bit (%d)" % [JyvwFile.BITS[k], n[k]])
-	_hist_max = 1
-	for v in _hist:
-		_hist_max = maxi(_hist_max, v)
+	if film == null:             # a film's grows as its scenes load, see _draw_timeline
+		_hist = f.live_histogram(TIMELINE_BINS)
+		_hist_max = maxi(1, Array(_hist).max())
+		print("[jyvw] debug: timeline built, peak %d live blobs" % _hist_max)
 	deselect()
-	print("[jyvw] debug: timeline built, peak %d live blobs" % _hist_max)
 
 
 ## Tuck the panel and timeline away (or bring them back). The debug view, overlays,
@@ -809,8 +811,14 @@ func scale_selection(k: float, all_or_clicked := true) -> void:
 func _draw_timeline() -> void:
 	var r := Rect2(Vector2.ZERO, _timeline.size)
 	_timeline.draw_rect(r, Color(0, 0, 0, 0.6))
-	if _file == null or _file.duration <= 0.0 or _hist.is_empty():
+	if _film != null:
+		_hist = _film.hist
+		_hist_max = maxi(1, Array(_hist).max())
+	if _file == null or player.duration() <= 0.0 or _hist.is_empty():
 		return
+	var length: float = player.duration()
+	var offset: float = _film.scenes[player.scene_shown].start if _film != null else 0.0
+	var now: float = player.time if _film != null else _time
 	var w := r.size.x
 	var h := r.size.y - 14.0
 	var bw := w / _hist.size()
@@ -820,31 +828,31 @@ func _draw_timeline() -> void:
 	if not _sel_fields.is_empty():
 		var rng := _file.blob_visible_range(_sel_fields)
 		var spans := [rng]
-		if _file.loop:   # the part beyond either end of the clip wraps to the other end
+		if _file.loop and _film == null:   # the part beyond either end of the clip wraps to the other end
 			var d := _file.duration
 			spans = [Vector2(rng.x, rng.y), Vector2(rng.x + d, rng.y + d), Vector2(rng.x - d, rng.y - d)]
 		for sp in spans:
-			var x0 := clampf(sp.x / _file.duration, 0.0, 1.0) * w
-			var x1 := clampf(sp.y / _file.duration, 0.0, 1.0) * w
+			var x0 := clampf((sp.x + offset) / length, 0.0, 1.0) * w
+			var x1 := clampf((sp.y + offset) / length, 0.0, 1.0) * w
 			if x1 > x0:
 				_timeline.draw_rect(Rect2(x0, 10.0, maxf(x1 - x0, 2.0), 4.0), Color(0.2, 1.0, 1.0))
-	for sg in _file.segments:   # where each file of a folder starts
-		var xs: float = clampf(sg.start / _file.duration, 0.0, 1.0) * w
+	for sg in player.segments():   # where each file of a folder starts
+		var xs: float = clampf(sg.start / length, 0.0, 1.0) * w
 		_timeline.draw_line(Vector2(xs, 14.0), Vector2(xs, r.size.y), Color(1, 1, 1, 0.35), 1.0)
-	var xp := clampf(_time / _file.duration, 0.0, 1.0) * w
+	var xp := clampf(now / length, 0.0, 1.0) * w
 	_timeline.draw_line(Vector2(xp, 0), Vector2(xp, r.size.y), Color(1, 0.25, 0.25), 2.0)
-	var cur := _hist[clampi(int(_time / _file.duration * _hist.size()), 0, _hist.size() - 1)]
+	var cur := _hist[clampi(int(now / length * _hist.size()), 0, _hist.size() - 1)]
 	var font := get_theme_default_font()
 	_timeline.draw_string(font, Vector2(6, 11), "live blobs over time (peak %d, now %d) - click/drag to scrub"
 		% [_hist_max, cur], HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.85, 0.85, 0.85))
 
 
 func _timeline_input(event: InputEvent) -> void:
-	if _file == null or _file.duration <= 0.0:
+	if _file == null or player.duration() <= 0.0:
 		return
 	var press: bool = event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed
 	var drag: bool = event is InputEventMouseMotion and (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0
 	if press or drag:
 		var x: float = clampf(event.position.x / _timeline.size.x, 0.0, 1.0)
-		player.seek(x * _file.duration)
+		player.seek(x * player.duration())
 		_timeline.accept_event()

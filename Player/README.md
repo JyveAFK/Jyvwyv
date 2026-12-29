@@ -43,8 +43,8 @@ folder can also be given on the command line: `godot --path . -- /path/to/clip.j
 
 ## Folders: several files in order
 
-Drop a folder on the window (or set `jyvw_folder`). Its files play as one clip, one after
-another, with one timeline:
+Drop a folder on the window (or set `jyvw_folder`). Its files play one after another, with
+one timeline:
 
 - an **encode.py scene folder** (has `scenes.json`): the encoded scenes in scene order;
   scenes not encoded yet are skipped (the console lists them)
@@ -52,14 +52,29 @@ another, with one timeline:
 - any other folder: every `.jyvw` in it, sorted by name (`clip2` before `clip10`), with
   low-detail versions (`clip_low25_4bit.jyvw`) counted as versions, not as more files
 
-Each file keeps to its own time slot, exactly as `assemble.py` joins them, so the joins
-are clean cuts and the result looks the same as playing the assembled file. Loading
-runs in the background with progress on screen and in the console. The HUD shows which
-file is playing; **PageUp / PageDown** jump between files; the debug timeline marks
-where each file starts. Edits work on the joined clip, and **Save as** writes it as one
-file. Looping files play once inside a folder. With loop on (the default, L toggles it) the
-folder plays through and then starts again from its first file; with it off,
-playback stops after the last file.
+Each file keeps to its own time slot, as when `assemble.py` joins them, so the cuts are
+clean. The HUD shows which file is playing; **PageUp / PageDown** jump between files; the
+debug timeline marks where each file starts. Looping files play once inside a folder. With
+loop on (the default, L toggles it) the folder plays through and then starts again from its
+first file; with it off, playback stops after the last file.
+
+The files aren't joined or all loaded first. The player reads each one's length, loads the
+first and starts, so a whole film starts about as fast as one scene. While it plays:
+
+- It loads the next 10 seconds or so in the background (at least two files, more at higher
+  speeds), and puts the next two on the graphics card before their cuts.
+- Files already played stay in memory up to about 512 MB, then the ones used longest ago go.
+- Jumping to a file that isn't loaded keeps the last picture up until it is.
+- A file that can't be read is skipped, with a message.
+- The debug timeline's blob graph fills in as files load.
+
+Edits belong to the file on screen, and **Save as** writes that file only
+(`<file>_edited.jyvw` beside it). In a folder without `scenes.json` or a `.jyvwlist`, that
+copy counts as one more file the next time you open the folder. Files with edits stay in memory while you look at
+others, and the HUD lists them. To get the whole film as one file, use `Encode/assemble.py`.
+
+Stream folders are still loaded whole and joined first, because their blobs reach from one
+part into the next. So does the offline renderer with a folder.
 
 A `.jyvwlist` (written by `lowdetail.py`) opens like a folder: its files in the listed order.
 
@@ -72,7 +87,8 @@ there are.
 
 - **,** goes to the next smaller version and **.** to the next bigger one, at the same
   moment and zoom. The current version keeps playing while the other one loads. Versions
-  already loaded stay in memory (up to about 1 GB) and switch at once.
+  already loaded stay in memory (up to about 1 GB) and switch at once. In a folder only the
+  scene on screen and the next few load again.
 - **/** goes to the next colour setting there is (16-bit, 8-bit, 4-bit, mixed) at the same size.
   The original has only one, so there it sets what the next low version will use.
 - **A** turns Auto on or off. It goes one version smaller when playback stays under the
@@ -84,7 +100,8 @@ there are.
   bigger one. One without the chosen colour setting plays mixed.
 - Files named just `clip_low25.jyvw`, from before there were several colour settings, count as
   mixed.
-- A version with unsaved edits isn't switched away from: save or undo them first.
+- A version with unsaved edits isn't switched away from: undo them first. In a folder that
+  goes for the edited file; the others switch.
 
 From a script: `level` (100 = the original, 25 = `_low25`), `level_colour` (`"16"`,
 `"8"`, `"4"` or `"mixed"`), `auto_level` and `set_level()`.
@@ -185,7 +202,7 @@ With the debug panel open (D), you can delete blobs that shouldn't be there
 | Scale | **Alt + mouse wheel** scales every selected blob; **Size /2, x2, x10** buttons too |
 | Edit the clicked blob | **Size x / y** (source pixels), **Angle**, **Weight** (its peak; above 1 it wins over the blobs around it), **Colour** |
 | Pin | stops it moving, turning, growing and changing colour, where it is now; a blob that follows a group becomes a blob of its own |
-| Life: whole scene | visible for the whole scene (its file, in a folder; else the whole clip) at full weight |
+| Life: whole scene | visible for the whole file at full weight |
 | Undo | **Ctrl+Z** or **Undo**, one step at a time (a slider drag is one step); **Restore deleted** brings deleted blobs back and keeps edits |
 | Save | **Ctrl+S** or **Save as**: writes a new `.jyvw` (default `<name>_edited.jyvw`) with the edits, without the deleted blobs |
 
@@ -225,8 +242,9 @@ resolution, live blobs, and the busiest tile. If it reports **OVERFLOW**, raise
 ```
 jyvw/jyvw_file.gd          loads .jyvw v3 (decompresses zstd/deflate, rebuilds start times), v2 and legacy .stsp,
                            into one column-per-value layout uploaded straight to the GPU;
-                           greyscale and cropped (bars) files, folders joined into one clip,
+                           greyscale and cropped (bars) files, stream folders joined into one clip,
                            blob deletion and editing with undo, and save_as() writing a v3 file
+jyvw/jyvw_film.gd          a folder played scene by scene: loading ahead, letting go, versions per scene
 jyvw/jyvw_renderer.gd      RenderingDevice resources + per-frame dispatch (reusable)
 jyvw/jyvw_slice_bin.glsl   pass 1: slice each blob at t (applying its group track), bin it into 16x16 tiles
 jyvw/jyvw_raster.glsl      pass 2: per tile, sum(w*rgb)/sum(w) into an RGBA8 texture
@@ -243,7 +261,8 @@ data/                      test_clip.jyvw (6 s clip), loop_clip.jyvw (seamless 2
 `JyvwRenderer` doesn't depend on the player. Create one with
 `RenderingServer.get_rendering_device()`, then call `setup(file)`,
 `resize(w, h)` and `render(t)` on the render thread
-(`RenderingServer.call_on_render_thread`). Show `out_tex` through a
+(`RenderingServer.call_on_render_thread`). To change to another file, `keep_files([a, b])` every
+frame uploads it ahead of time and `show_file(b)` swaps. Show `out_tex` through a
 `Texture2DRD`, which can go on any material: a TV screen, a billboard, a
 background. `jyvw_player.gd` is the worked example.
 
@@ -270,8 +289,8 @@ Filters to export non-resource files** or the files won't be packed.
   that can show at the current moment are checked each frame. Drawing costs the
   same for a film as for a short clip, and there is no limit from the graphics
   card on the number of blobs (before, some cards showed black above about 4.2
-  million). The whole file is still loaded at once, about 65 bytes of video memory
-  per blob.
+  million). A single file is loaded whole, about 65 bytes of video memory per blob; a
+  folder only a few scenes at a time.
 - While paused, the picture is only drawn again when something changes (time,
   size, zoom, adjustments, edits). With the debug panel open it's drawn every
   frame, for the timings and blob picking.
