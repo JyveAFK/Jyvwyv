@@ -11,7 +11,7 @@ extends SceneTree
 ## Zoom: --zoom 4 --centre 0.75,0.25 renders a quarter of the frame's width around that point
 ## Picture: --brightness B --contrast C --saturation S --lut file (.png gradient or LUT, .cube,
 ##          .tres) --grey --posterize LEVELS [--dither] (as the player's picture panel)
-## --in can be a folder or a .jyvwlist, with --level 25 for its low-detail versions (folder played in order, as in the player). Files with cropped bars are
+## --in can be a folder or a .jyvwlist, with --level 25 --colour 4 for its low-detail versions (folder played in order, as in the player). Files with cropped bars are
 ## written as the full frame with the bars, unless --no-bars.
 ##
 ## Needs a GPU-backed rendering driver (do not pass --headless).
@@ -30,7 +30,7 @@ func _init() -> void:
 		return
 	var src: String = args["in"]
 	var joined := DirAccess.dir_exists_absolute(src) or src.get_extension().to_lower() == "jyvwlist"
-	var file := JyvwFile.load_folder(src, Callable(), int(args.get("level", "100"))) if joined else JyvwFile.load_file(src)
+	var file := JyvwFile.load_folder(src, Callable(), int(args.get("level", "100")), args.get("colour", "mixed")) if joined else JyvwFile.load_file(src)
 	if not file.is_valid():
 		quit(1)
 		return

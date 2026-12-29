@@ -71,6 +71,9 @@ A list plays its files in order, and a **Version** box appears:
 - **Full**, **Low 50%** and so on always play that version. What is already there keeps
   playing until it arrives. A file without that version plays its next bigger one.
 
+If the low versions come in several colour settings (16, 8, 4-bit, mixed), a second box chooses
+between them. Auto stays within the chosen setting. A file without it plays mixed.
+
 A dropdown entry works too: `<option value="stream:streams/film/film.jyvwlist">Film</option>`.
 
 ## What the page does with a stream

@@ -26,7 +26,7 @@ How-to docs: [Encode/README.md](Encode/README.md) (install, options, recipes),
 | `assemble.py` | Joins scene files (or any clips) end to end into one `.jyvw` | `jyvenc/assemble.py` |
 | `stream.py` | Cuts a `.jyvw` into short parts plus `manifest.json` for streaming | `jyvenc/stream.py` |
 | `shrink.py` | Makes a smaller `.jyvw` from an existing one, no source needed | `lowdetail`, `colour_bits`, `io` |
-| `lowdetail.py` | Writes low-detail versions (`_low50`, `_low25`, …) beside a file or every scene in a folder, plus a `.jyvwlist`; `--test` tries settings on short samples and recommends some | `lowdetail`, `colour_bits`, `io`, `assemble.read_scene_list` |
+| `lowdetail.py` | Writes low-detail versions (`_low50_mixed`, `_low25_4bit`, …: every level in every colour setting) beside a file or every scene in a folder, plus a `.jyvwlist`; `--test` tries settings on short samples and recommends some | `lowdetail`, `colour_bits`, `io`, `assemble.read_scene_list` |
 | `play.py` | Reference player: renders a `.jyvw` to mp4 / png / frames at any size, fps, speed | `model`, `render`, `light`, `io` |
 
 ## Encode/jyvenc/ — the library
@@ -59,7 +59,7 @@ comparison), and `make_*_clip.py`
 | File | What it does |
 |---|---|
 | `main.tscn` | The scene: one `JyvwPlayer` node |
-| `jyvw/jyvw_player.gd` | `JyvwPlayer` Control: playback, keys, HUD, drag-and-drop, folders (threaded load), low-detail versions by hand or Auto (`set_level`, `_auto_level`), zoom, black bars, loop, sharpening. Owns the renderer, debug panel and picture panel |
+| `jyvw/jyvw_player.gd` | `JyvwPlayer` Control: playback, keys, HUD, drag-and-drop, folders (threaded load), low-detail versions by hand or Auto and their colour settings (`set_level`, `step_colour`, `_auto_level`), zoom, black bars, loop, sharpening. Owns the renderer, debug panel and picture panel |
 | `jyvw/jyvw_file.gd` | `JyvwFile`: reads `.jyvw` into the GPU column layout, joins folders into one clip, blob queries, editing with undo, `save_as` |
 | `jyvw/jyvw_renderer.gd` | `JyvwRenderer`: runs the two compute passes, light buffer, LUT textures, picking, offline read-back |
 | `jyvw/jyvw_slice_bin.glsl` | Pass 1: slice each blob at t and bin it into 16×16 tiles |

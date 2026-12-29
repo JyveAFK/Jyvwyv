@@ -100,8 +100,8 @@ def make_steps(clips, work, videos, quick):
                   [video, out("bits.jyvw"), "--colour-bits", "mixed", "--refit", "20" if quick else "300"], out("bits.jyvw")))
     effort = ["--effort", "2" if quick else "20"]
     steps.append(("lowtest", "lowdetail.py --test, 1 s", "lowdetail.py", [video, "--test", "--levels", "50,25", *effort], None))
-    steps.append(("low", "lowdetail.py, 50% and 25%", "lowdetail.py", [video, "--levels", "50,25", "--redo", *effort],
-                  video.replace(".jyvw", "_low25.jyvw")))
+    steps.append(("low", "lowdetail.py, 50% and 25%, all colours", "lowdetail.py", [video, "--levels", "50,25", "--redo", *effort],
+                  video.replace(".jyvw", "_low25_mixed.jyvw")))
     steps.append(("play", "play.py to mp4", "play.py", [video, out("played.mp4"), "--width", "640"], out("played.mp4")))
     steps.append(("renderers", "check_gpu.py", os.path.join("tools", "check_gpu.py"), [video], None))
     return steps
