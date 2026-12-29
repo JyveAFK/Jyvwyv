@@ -1087,10 +1087,13 @@ static func _logit(c: float) -> float:
 
 # --- folders ------------------------------------------------------------------
 
-## The files a folder plays, in order: [{path, label, start (stream parts only)}],
+## The files a folder or .jyvwlist plays, in order: [{path, label, versions (see
+## versions_in), start (stream parts only)}],
 ## plus "stream" (a stream folder: parts keep their manifest start times) and
 ## "duration" (stream folders), or "error".
 static func folder_entries(dir: String) -> Dictionary:
+	if dir.get_extension().to_lower() == "jyvwlist":
+		return _list_entries(dir)
 	var man_path := dir.path_join("manifest.json")
 	var scenes_path := dir.path_join("scenes.json")
 	if FileAccess.file_exists(man_path):
@@ -1109,24 +1112,50 @@ static func folder_entries(dir: String) -> Dictionary:
 			return {"error": "%s is not an encode.py scene list" % scenes_path}
 		var out := []
 		var missing := []
+		var found := {}        # folder -> the versions in it
 		for sc in info.scenes:
 			var f = sc.get("file")
-			if f == null or not FileAccess.file_exists(dir.path_join(f)):
+			var versions := {}
+			if f != null:
+				var full := dir.path_join(f)
+				if not found.has(full.get_base_dir()):
+					found[full.get_base_dir()] = versions_in(full.get_base_dir())
+				versions = found[full.get_base_dir()].get(full.get_file(), {})
+			if versions.is_empty():
 				missing.append(int(sc.index))
 				continue
-			out.append({"path": dir.path_join(f), "label": "scene %d" % int(sc.index)})
+			out.append({"path": dir.path_join(f), "label": "scene %d" % int(sc.index), "versions": versions})
 		if not missing.is_empty():
 			print("[jyvw]   %d scene(s) not encoded yet, skipped: %s" % [missing.size(), str(missing)])
 		return {"entries": out, "stream": false}
-	var names := []
-	for f in DirAccess.get_files_at(dir):
-		# low-detail versions (scene_007_low25.jyvw) aren't more scenes: Encode/lowdetail.py makes them
-		if f.get_extension().to_lower() in ["jyvw", "stsp"] and low_level(f) == 0:
-			names.append(f)
+	# low-detail versions (scene_007_low25.jyvw) aren't more scenes, but other versions of one
+	var all := versions_in(dir)
+	var names: Array = all.keys()
 	names.sort_custom(func(a, b): return a.naturalnocasecmp_to(b) < 0)
 	var out := []
 	for f in names:
-		out.append({"path": dir.path_join(f), "label": f})
+		out.append({"path": dir.path_join(f), "label": f, "versions": all[f]})
+	return {"entries": out, "stream": false}
+
+
+## A .jyvwlist (written by Encode/lowdetail.py): files in playing order with their versions.
+static func _list_entries(path: String) -> Dictionary:
+	var info = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if typeof(info) != TYPE_DICTIONARY or info.get("format", "") != "jyvw-list":
+		return {"error": "%s is not a JyveWyve list" % path}
+	var dir := path.get_base_dir()
+	var out := []
+	for e in info.files:
+		var versions := {}
+		if FileAccess.file_exists(dir.path_join(e.file)):
+			versions[100] = dir.path_join(e.file)
+		for v in e.get("levels", []):
+			if FileAccess.file_exists(dir.path_join(v.file)):
+				versions[int(v.level)] = dir.path_join(v.file)
+		if versions.is_empty():
+			print("[jyvw]   %s is listed but not there, skipped" % e.file)
+			continue
+		out.append({"path": dir.path_join(e.file), "label": str(e.file).get_file(), "versions": versions})
 	return {"entries": out, "stream": false}
 
 
@@ -1138,10 +1167,43 @@ static func low_level(file_name: String) -> int:
 	return int(num) if num.is_valid_int() else 0
 
 
+## scene_007_low25.jyvw -> scene_007.jyvw (an original stays as it is).
+static func original_name(file_name: String) -> String:
+	if low_level(file_name) == 0:
+		return file_name
+	return file_name.substr(0, file_name.rfind("_low")) + "." + file_name.get_extension()
+
+
+## The clips in a folder: original file name -> {level: path}, level 100 being the original
+## and 25 its _low25 version. The original itself may be missing.
+static func versions_in(dir: String) -> Dictionary:
+	var out := {}
+	for f in DirAccess.get_files_at(dir):
+		if not (f.get_extension().to_lower() in ["jyvw", "stsp"]):
+			continue
+		var clip := original_name(f)
+		if not out.has(clip):
+			out[clip] = {}
+		out[clip][low_level(f) if low_level(f) > 0 else 100] = dir.path_join(f)
+	return out
+
+
+## The version to play when `level` is asked for: that one, else the next bigger one there
+## is, else the biggest.
+static func pick_level(versions: Dictionary, level: int) -> int:
+	var levels: Array = versions.keys()
+	levels.sort()
+	for v in levels:
+		if v >= level:
+			return v
+	return levels.back() if not levels.is_empty() else 100
+
+
 ## Every file in a folder joined end to end into one clip (see folder_entries for the
 ## order). Each file keeps to its own slot, as in Encode/jyvenc/assemble.py, so the joins
 ## are clean cuts. progress.call(text) is called as files load (from any thread).
-static func load_folder(dir: String, progress := Callable()) -> JyvwFile:
+## level: which version of each file to load (see pick_level).
+static func load_folder(dir: String, progress := Callable(), level := 100) -> JyvwFile:
 	var t_begin := Time.get_ticks_msec()
 	var R := JyvwFile.new()
 	R.path = dir
@@ -1158,7 +1220,8 @@ static func load_folder(dir: String, progress := Callable()) -> JyvwFile:
 		print("[jyvw] " + msg)
 		if progress.is_valid():
 			progress.call(msg)
-		var f := JyvwFile.load_file(entries[k].path)
+		var versions: Dictionary = entries[k].get("versions", {})
+		var f := JyvwFile.load_file(versions[pick_level(versions, level)] if not versions.is_empty() else entries[k].path)
 		if not f.is_valid():
 			return R._fail("%s: %s" % [entries[k].label, f.error])
 		files.append(f)

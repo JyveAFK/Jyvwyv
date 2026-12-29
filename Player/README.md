@@ -37,6 +37,8 @@ folder can also be given on the command line: `godot --path . -- /path/to/clip.j
 | P | hide / show the debug panel, keeping the debug view on |
 | C | picture panel: brightness, contrast, saturation, colour correction, greyscale, posterise |
 | PageUp / PageDown | previous / next file when playing a folder |
+| , / . | smaller / bigger version of the file, when it has low-detail versions (see below) |
+| A | pick the version automatically |
 
 ## Folders: several files in order
 
@@ -46,8 +48,8 @@ another, with one timeline:
 - an **encode.py scene folder** (has `scenes.json`): the encoded scenes in scene order;
   scenes not encoded yet are skipped (the console lists them)
 - a **stream.py folder** (has `manifest.json`): the parts at their manifest times
-- any other folder: every `.jyvw` in it, sorted by name (`clip2` before `clip10`), leaving out
-  low-detail versions (`clip_low25.jyvw`, made by `lowdetail.py`)
+- any other folder: every `.jyvw` in it, sorted by name (`clip2` before `clip10`), with
+  low-detail versions (`clip_low25.jyvw`) counted as versions, not as more files
 
 Each file keeps to its own time slot, exactly as `assemble.py` joins them, so the joins
 are clean cuts and the result looks the same as playing the assembled file. Loading
@@ -57,6 +59,29 @@ where each file starts. Edits work on the joined clip, and **Save as** writes it
 file. Looping files play once inside a folder. With loop on (the default, L toggles it) the
 folder plays through and then starts again from its first file; with it off,
 playback stops after the last file.
+
+A `.jyvwlist` (written by `lowdetail.py`) opens like a folder: its files in the listed order.
+
+## Low-detail versions
+
+`Encode/lowdetail.py` writes smaller versions of a file beside it: `clip_low50.jyvw`,
+`clip_low25.jyvw` and so on. Open the file, its folder, an encode folder or the
+`.jyvwlist`, and the player finds them. The HUD shows which version is playing and which
+there are.
+
+- **,** goes to the next smaller version and **.** to the next bigger one, at the same
+  moment and zoom. The current version keeps playing while the other one loads. Versions
+  already loaded stay in memory (up to about 1 GB) and switch at once.
+- **A** turns Auto on or off. It goes one version smaller when playback stays under the
+  file's frame rate (at least 30 fps, or what the screen can show) for 1.5 s, and one bigger
+  after 10 s at nearly full screen rate. A version that was too slow is tried again after a
+  minute, then two, four and so on, or when you resize the window.
+- Opening `clip_low25.jyvw` itself starts with that version.
+- In a folder where only some files have the chosen version, the others play their next
+  bigger one.
+- A version with unsaved edits isn't switched away from: save or undo them first.
+
+From a script: `level` (100 = the original, 25 = `_low25`), `auto_level` and `set_level()`.
 
 ## Black bars and greyscale files
 
@@ -199,7 +224,7 @@ jyvw/jyvw_file.gd          loads .jyvw v3 (decompresses zstd/deflate, rebuilds s
 jyvw/jyvw_renderer.gd      RenderingDevice resources + per-frame dispatch (reusable)
 jyvw/jyvw_slice_bin.glsl   pass 1: slice each blob at t (applying its group track), bin it into 16x16 tiles
 jyvw/jyvw_raster.glsl      pass 2: per tile, sum(w*rgb)/sum(w) into an RGBA8 texture
-jyvw/jyvw_player.gd        player Control: playback, input, HUD, drag-and-drop, folders, bars, sharpening
+jyvw/jyvw_player.gd        player Control: playback, input, HUD, drag-and-drop, folders, versions, bars, sharpening
 jyvw/jyvw_debug.gd         debug panel, blob inspector + trail, timeline, GPU timings, blob selection and editor
 jyvw/jyvw_picture.gd       picture panel (C): brightness, contrast, saturation, colour correction, posterise
 jyvw/jyvw_lut.gd           loads colour correction gradients and 3D LUTs (images, .cube, Godot textures)
@@ -222,6 +247,7 @@ Don't use `--headless`; the tool needs a real GPU driver.
 
 ```
 godot --path . --script res://tools/render_jyvw.gd -- --in res://data/test_clip.jyvw --out out/slice.png --width 3840 --time 1.25
+godot --path . --script res://tools/render_jyvw.gd -- --in film_scenes/film_scenes.jyvwlist --level 25 --out out/low.png --width 1280 --time 1.25
 godot --path . --script res://tools/render_jyvw.gd -- --in res://data/test_clip.jyvw --out out/frames --width 1280 --fps 60 --speed 0.25
 ```
 

@@ -8,6 +8,8 @@ extends Control
 ##       H toggle HUD, Home restart, mouse wheel scrubs. Drop a .jyvw file on the window to open it,
 ##       or a folder to play its files in order (an encode.py scene folder, a stream.py folder or
 ##       any folder of .jyvw files); PageUp / PageDown jump between its files.
+## Low-detail versions (scene_007_low25.jyvw, made by Encode/lowdetail.py): , and . step to a
+## smaller / bigger one, A picks by itself: smaller when playback can't keep up.
 ## [ / ] sharpen less / more. C picture panel (brightness, contrast, saturation, colour
 ## correction, greyscale, posterise).
 ## Zoom: Ctrl+wheel (at the cursor) or + / -, middle- or right-drag pans, Z resets. The zoomed
@@ -33,6 +35,8 @@ extends Control
 @export_range(0.0, 1.5, 0.05) var sharpen := 0.0   ## light sharpening of the displayed frame (0 = off)
 @export var debug_enabled := false              ## show the debug panel on start (toggle with D)
 @export_dir var jyvw_folder := ""                ## play a folder instead of jyvw_path (when set)
+@export_range(1, 100) var level := 100           ## version to play: 100 = the original, 25 = its _low25 version
+@export var auto_level := false                  ## pick the version by how well playback keeps up
 
 @export_group("Picture")
 ## Picture adjustments, the same maths as WorldEnvironment's adjustment_* settings.
@@ -82,6 +86,15 @@ var _dicDrawn := {}                              ## what the picture on screen w
 var _intFramesToDraw := 0                        ## frames still to draw after the last change
 var _bolStatsOld := true                         ## drawn since the HUD's numbers were read
 var _bits_text := ""                             ## how many blobs have 4, 8, 16, 32-bit colours
+var _levels: Array = [100]                       ## versions there are, biggest first
+var _dicVersions := {}                           ## a single file's versions, level -> path (empty for a folder)
+var _dicLoaded := {}                             ## versions kept in memory, level -> JyvwFile
+var _intShown := 100                             ## the version on screen
+var _dicTooSlow := {}                            ## versions Auto found too slow, level -> {until, wait}
+var _fltAutoClock := 0.0                         ## seconds Auto has been on
+var _fltAutoTime := 0.0                          ## how long playback has been slow (below 0) or easy (above)
+var _fltAutoWait := 0.0                          ## seconds before Auto looks again
+var _vc2AutoSize := Vector2i.ZERO                ## render size _dicTooSlow was found at
 var _message := ""
 var _message_time := 0.0
 
@@ -170,52 +183,191 @@ func _ready() -> void:
 	var args := OS.get_cmdline_user_args()
 	var start := jyvw_folder if not jyvw_folder.is_empty() else jyvw_path
 	for a in args:
-		if not a.begins_with("--") and (DirAccess.dir_exists_absolute(a) or a.get_extension().to_lower() in ["jyvw", "stsp"]):
+		if not a.begins_with("--") and (DirAccess.dir_exists_absolute(a) or a.get_extension().to_lower() in ["jyvw", "stsp", "jyvwlist"]):
 			start = a
 			break
 	open(start)
 
 
-## Open a .jyvw file, or a folder of them (played in order as one clip).
+## Open a .jyvw file, a folder of them or a .jyvwlist (played in order as one clip).
 func open(path: String) -> void:
-	if DirAccess.dir_exists_absolute(path):
-		_open_folder(path)
-		return
-	var f := JyvwFile.load_file(path)
-	if not f.is_valid():
-		_hud.text = "Failed to open %s\n%s" % [path, f.error]
-		return
-	_install(f, path)
-
-
-func _open_folder(path: String) -> void:
 	if _thread != null:
-		return          # one folder at a time
-	_loading = "loading folder %s ..." % path
+		return          # one at a time
+	var versions := {}
+	var levels: Array = []
+	if DirAccess.dir_exists_absolute(path) or path.get_extension().to_lower() == "jyvwlist":
+		var fe := JyvwFile.folder_entries(path)
+		if path.get_extension().to_lower() == "jyvwlist" and fe.get("entries", []).size() == 1:
+			versions = fe.entries[0].versions        # one clip: open it as a file, so it can loop
+			path = fe.entries[0].path
+			levels = versions.keys()
+		else:
+			for e in fe.get("entries", []):
+				for v in e.get("versions", {100: ""}):
+					if not levels.has(v):
+						levels.append(v)
+	else:
+		# opening one version by name plays that one, and finds the others beside it
+		var low := JyvwFile.low_level(path)
+		var dir := path.get_base_dir()
+		if not auto_level or low > 0:
+			level = low if low > 0 else 100
+		auto_level = auto_level and low == 0
+		path = dir.path_join(JyvwFile.original_name(path.get_file()))
+		versions = JyvwFile.versions_in(dir).get(path.get_file(), {}) if not dir.is_empty() else {}
+		if versions.is_empty():
+			versions = {100: path}
+		levels = versions.keys()
+	levels.sort()
+	levels.reverse()
+	_levels = levels if not levels.is_empty() else [100]
+	level = _levels[_level_index()]
+	_dicVersions = versions
+	_dicLoaded = {}
+	_dicTooSlow = {}
+	_load(path, false)
+
+
+## Load version `level` of what is open in the background, then show it. keep: stay at the
+## same moment and zoom.
+func _load(path: String, keep: bool) -> void:
+	var intLevel := level
+	var versions := _dicVersions
+	_loading = "loading %s ..." % path
 	_thread = Thread.new()
 	_thread.start(func():
-		var f := JyvwFile.load_folder(path, func(m): _loading = m)
-		_folder_loaded.call_deferred(f, path))
+		var f: JyvwFile
+		if versions.is_empty():
+			f = JyvwFile.load_folder(path, func(m): _loading = m, intLevel)
+		else:
+			f = JyvwFile.load_file(versions[JyvwFile.pick_level(versions, intLevel)])
+		_loaded.call_deferred(f, path, intLevel, keep))
 
 
-func _folder_loaded(f: JyvwFile, path: String) -> void:
+func _loaded(f: JyvwFile, path: String, intLevel: int, keep: bool) -> void:
 	_thread.wait_to_finish()
 	_thread = null
 	_loading = ""
 	if not f.is_valid():
-		_hud.text = "Failed to open %s\n%s" % [path, f.error]
+		if file == null or not keep:
+			_hud.text = "Failed to open %s\n%s" % [path, f.error]
 		_flash_message("Failed to open %s: %s" % [path.get_file(), f.error])
+		level = _intShown if keep else level
 		return
-	_install(f, path)
+	if keep and (not file.deleted.is_empty() or file.edit_count() > 0):
+		level = _intShown           # edited while the other version was loading: stay here
+		return
+	_keep_loaded(intLevel, f)
+	_intShown = intLevel
+	_install(f, path, keep)
+	if level != intLevel:           # another version was asked for meanwhile
+		_show_level()
 
 
-func _install(f: JyvwFile, path: String) -> void:
+## Keep versions in memory for quick switching, up to about 1 GB.
+func _keep_loaded(intLevel: int, f: JyvwFile) -> void:
+	_dicLoaded[intLevel] = f
+	var intBytes := 0
+	for v in _dicLoaded:
+		intBytes += _dicLoaded[v].gpu_bytes.size()
+	if intBytes > 1 << 30:
+		_dicLoaded = {intLevel: f}
+
+
+## Play another version (100 = the original), staying at the same moment.
+func set_level(intLevel: int) -> void:
+	if file == null or intLevel == level:
+		return
+	if not file.deleted.is_empty() or file.edit_count() > 0:
+		_flash_message("This version has edits: save a copy (Ctrl+S) or undo them before switching")
+		return
+	level = intLevel
+	if _thread == null:
+		_show_level()
+
+
+func _show_level() -> void:
+	if not file.deleted.is_empty() or file.edit_count() > 0:
+		level = _intShown           # edited while another version was loading
+	elif _dicLoaded.has(level):
+		_intShown = level
+		_install(_dicLoaded[level], jyvw_path, true)
+	else:
+		_load(jyvw_path, true)
+
+
+## Step to the next smaller (1) or bigger (-1) version by hand, which turns Auto off.
+func step_level(intStep: int) -> void:
+	if _levels.size() < 2:
+		_flash_message("No low-detail versions here (Encode/lowdetail.py makes them)")
+		return
+	auto_level = false
+	set_level(_levels[clampi(_level_index() + intStep, 0, _levels.size() - 1)])
+	_flash_message("Version: %s" % level_name(level))
+
+
+## Where the version being played is in _levels.
+func _level_index() -> int:
+	for k in range(_levels.size() - 1, -1, -1):
+		if _levels[k] >= level:
+			return k
+	return 0
+
+
+static func level_name(intLevel: int) -> String:
+	return "full" if intLevel >= 100 else "low %d%%" % intLevel
+
+
+## Auto: a smaller version after 1.5 s of playback that can't keep up, a bigger one after
+## 10 s that runs easily. One that was too slow is tried again after a minute, then after
+## two, four and so on, or when the window size changes.
+func _auto_level(delta: float) -> void:
+	_fltAutoClock += delta
+	if _render_size != _vc2AutoSize:
+		_vc2AutoSize = _render_size
+		_dicTooSlow = {}
+		_fltAutoWait = 1.0
+	if _thread != null or not playing or file.is_still() or get_window().mode == Window.MODE_MINIMIZED:
+		_fltAutoWait = 1.0
+	if _fltAutoWait > 0.0:
+		_fltAutoWait -= delta
+		_fltAutoTime = 0.0
+		return
+	var fltScreen := DisplayServer.screen_get_refresh_rate()
+	if not (fltScreen > 0.0):       # unknown, which can also come as NaN
+		fltScreen = 60.0
+	var fltNow := Engine.get_frames_per_second()
+	var k := _level_index()
+	if fltNow < minf(maxf(file.fps, 30.0), fltScreen * 0.9):
+		_fltAutoTime = minf(_fltAutoTime, 0.0) - delta
+		if _fltAutoTime < -1.5:
+			var fltWait: float = _dicTooSlow.get(_levels[k], {}).get("wait", 30.0) * 2.0
+			_dicTooSlow[_levels[k]] = {"until": _fltAutoClock + fltWait, "wait": fltWait}
+			_auto_step(k + 1)
+	elif fltNow >= fltScreen * 0.9:
+		_fltAutoTime = maxf(_fltAutoTime, 0.0) + delta
+		if _fltAutoTime > 10.0 and k > 0 and _fltAutoClock > _dicTooSlow.get(_levels[k - 1], {}).get("until", 0.0):
+			_auto_step(k - 1)
+	else:
+		_fltAutoTime = 0.0
+
+
+func _auto_step(k: int) -> void:
+	_fltAutoWait = 2.0
+	if k >= 0 and k < _levels.size() and file.deleted.is_empty() and file.edit_count() == 0:
+		set_level(_levels[k])
+
+
+func _install(f: JyvwFile, path: String, keep := false) -> void:
 	_close_renderer()
 	file = f
 	jyvw_path = path
-	time = 0.0
-	zoom = 1.0
-	view_centre = Vector2(0.5, f.aspect * 0.5)
+	if keep:
+		time = clampf(time, 0.0, f.duration)
+	else:
+		time = 0.0
+		zoom = 1.0
+		view_centre = Vector2(0.5, f.aspect * 0.5)
 	_bits_text = f.bits_text()
 	_debug.set_file(file)
 	renderer = JyvwRenderer.new(RenderingServer.get_rendering_device())
@@ -269,6 +421,8 @@ func _process(delta: float) -> void:
 
 	_layout()
 	_render_size = _target_size()
+	if auto_level and _levels.size() > 1:
+		_auto_level(delta)
 	if _lut_dirty and renderer:
 		_lut_dirty = false
 		_redraw()
@@ -547,6 +701,9 @@ func _update_hud() -> void:
 		var sg: Dictionary = file.segments[k]
 		lines.append("file %d / %d: %s   (starts %.2f s, %.2f s long)   PageUp/PageDown previous/next" % [
 			k + 1, file.segments.size(), sg.label, sg.start, sg.length])
+	if _levels.size() > 1:
+		lines.append("version: %s%s   (there are: %s)   , smaller  . bigger  A auto" % [level_name(_intShown),
+			", auto" if auto_level else "", ", ".join(_levels.map(level_name))])
 	if file.grey or not file.matte.is_empty():
 		lines.append(("greyscale" if file.grey else "") + ("   " if file.grey and not file.matte.is_empty() else "")
 			+ ("bars: picture %dx%d in a %dx%d frame" % [file.src_width, file.src_height,
@@ -606,6 +763,14 @@ func _unhandled_input(event: InputEvent) -> void:
 					var k := file.segment_at(time) + (1 if event.keycode == KEY_PAGEDOWN else -1)
 					if k >= 0 and k < file.segments.size():
 						_seek(file.segments[k].start + 1e-4)
+			KEY_COMMA:
+				step_level(1)
+			KEY_PERIOD:
+				step_level(-1)
+			KEY_A:
+				auto_level = not auto_level
+				_fltAutoWait = 1.0
+				_flash_message("Version: auto" if auto_level else "Version: %s" % level_name(level))
 			KEY_C:
 				if not event.ctrl_pressed:
 					_picture.visible = not _picture.visible
@@ -715,6 +880,6 @@ func _apply_filter() -> void:
 
 func _on_files_dropped(files: PackedStringArray) -> void:
 	for f in files:
-		if DirAccess.dir_exists_absolute(f) or f.get_extension().to_lower() in ["jyvw", "stsp"]:
+		if DirAccess.dir_exists_absolute(f) or f.get_extension().to_lower() in ["jyvw", "stsp", "jyvwlist"]:
 			open(f)
 			return

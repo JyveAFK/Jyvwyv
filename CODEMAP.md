@@ -59,7 +59,7 @@ comparison), and `make_*_clip.py`
 | File | What it does |
 |---|---|
 | `main.tscn` | The scene: one `JyvwPlayer` node |
-| `jyvw/jyvw_player.gd` | `JyvwPlayer` Control: playback, keys, HUD, drag-and-drop, folders (threaded load), zoom, black bars, loop, sharpening. Owns the renderer, debug panel and picture panel |
+| `jyvw/jyvw_player.gd` | `JyvwPlayer` Control: playback, keys, HUD, drag-and-drop, folders (threaded load), low-detail versions by hand or Auto (`set_level`, `_auto_level`), zoom, black bars, loop, sharpening. Owns the renderer, debug panel and picture panel |
 | `jyvw/jyvw_file.gd` | `JyvwFile`: reads `.jyvw` into the GPU column layout, joins folders into one clip, blob queries, editing with undo, `save_as` |
 | `jyvw/jyvw_renderer.gd` | `JyvwRenderer`: runs the two compute passes, light buffer, LUT textures, picking, offline read-back |
 | `jyvw/jyvw_slice_bin.glsl` | Pass 1: slice each blob at t and bin it into 16×16 tiles |
@@ -79,8 +79,10 @@ texture. Needs the Forward+ renderer (compute shaders).
 ## jyvw_web/
 
 `index.html` is the whole web player: parsing (`parseJyvw`), the light track,
-three.js shaders, file and stream sources, UI. Loads three.js and fzstd from
-jsDelivr. `samples/` holds base64 copies of clips (`.jyvw.txt`) and two stream folders.
+three.js shaders, file and stream sources (`fileMedia`, `streamMedia`, and `listMedia` for
+`.jyvwlist` files with low-detail versions, by hand or by download speed), UI. Loads three.js and fzstd from
+jsDelivr. `samples/` holds base64 copies of clips (`.jyvw.txt`) two stream folders and `levels/`, a
+`.jyvwlist` with low-detail versions.
 
 ## Where to start for common jobs
 

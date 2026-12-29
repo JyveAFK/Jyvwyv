@@ -55,6 +55,24 @@ The parts are plain binary `.jyvw` files; `--base64` writes them as text
 instead (`.jyvw.txt`), which only matters for hosts that serve nothing but text.
 The player reads both.
 
+## Low-detail versions
+
+`Encode/lowdetail.py` makes smaller versions of a file, or of every scene in an encode
+folder, and a `.jyvwlist` that names them all. Copy the folder to your server as it is and
+enter the address of the list, e.g. `streams/film/film.jyvwlist`. To play it from disk, use
+**Open stream folder…**, or drop the list and its files on the video together.
+
+A list plays its files in order, and a **Version** box appears:
+
+- **Auto** (the default) goes by download speed. The first file starts at its smallest
+  version. Each later one gets the biggest version that the measured speed can deliver in time.
+  When every file coming up has something to show, spare time goes into better versions. If
+  playback has to wait for a big version, it is dropped for the smallest.
+- **Full**, **Low 50%** and so on always play that version. What is already there keeps
+  playing until it arrives. A file without that version plays its next bigger one.
+
+A dropdown entry works too: `<option value="stream:streams/film/film.jyvwlist">Film</option>`.
+
 ## What the page does with a stream
 
 It reads `manifest.json`, fetches the parts needed for the current time, starts
@@ -62,7 +80,8 @@ playing, and keeps the next few seconds fetched ahead of the playhead. If a part
 hasn't arrived, it shows "Buffering…" and waits. Seeking fetches the parts
 visible at the new time. Parts far from the playhead are freed. The buffer bar
 under the position slider shows which parts are in memory (bright) or loading
-(faint). "Simulate a slow connection" delays each part by about a second, so you
-can watch this happen.
+(faint). "Simulate a slow connection" limits all downloads together to about
+60 KB/s, so you can watch this happen.
 
-`samples/` holds the demo clips and two demo streams (as base64 text).
+`samples/` holds the demo clips and two demo streams (as base64 text), and
+`levels/`, three scenes with low-detail versions.
