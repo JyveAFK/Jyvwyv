@@ -179,8 +179,8 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
         </div>
         <div class="file-row">
           <label class="file-btn" for="file">Open .jyvw…</label>
-          <input type="file" id="file" accept=".jyvw,.jyvwlist,.ogg" multiple>
-          <small>or drop it on the video, with its .ogg for sound</small>
+          <input type="file" id="file" accept=".jyvw,.jyvwlist,.ogg,.opus" multiple>
+          <small>or drop it on the video, with its .ogg or .opus for sound</small>
         </div>
         <div class="file-row">
           <label class="file-btn" for="folder">Open stream folder…</label>
@@ -224,8 +224,9 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
         <div class="label"><label for="volume">Sound</label><output id="sound-out"></output></div>
         <div class="slider-row">
           <input type="range" id="volume" min="0" max="100" step="1" value="100">
-          <button id="mute" title="Sound on / off (M)" aria-pressed="false">Mute</button>
+          <button id="mute" title="Sound on / off (M or V)" aria-pressed="false">Mute</button>
         </div>
+        <select id="sound-level" aria-label="Sound quality" title="Shift+V jumps between high and low" hidden></select>
       </div>
 
       <div class="group">
@@ -1151,6 +1152,7 @@ function listMedia(list, source, name) {
 // has arrived so far.
 async function fetchPart(source, file, onBytes = () => {}, signal = undefined) {
   const slow = slowNet;
+  const t0 = performance.now();
   let buf = await source.get(file, slow ? () => {} : onBytes, signal);
   if (typeof buf === "string") buf = b64ToBuffer(buf);
   // the slow connection: all downloads together get SLOW_RATE bytes per second
@@ -1159,8 +1161,13 @@ async function fetchPart(source, file, onBytes = () => {}, signal = undefined) {
     await new Promise((r) => setTimeout(r, slowUntil - performance.now()));
     onBytes(Math.min(n + SLOW_RATE / 10, buf.byteLength));
   }
+  if (buf.byteLength > 16384) {                    // smaller ones say more about delay than speed
+    const now = buf.byteLength / Math.max((performance.now() - t0) / 1000, 0.002);
+    netRate = netRate ? 0.5 * (netRate + now) : now;
+  }
   return buf;
 }
+let netRate = 0;                 // measured download speed, bytes per second
 const SLOW_RATE = 60 * 1024;
 let slowUntil = 0;
 
@@ -1187,6 +1194,7 @@ function urlSource(manifestUrl) {
       if (file.endsWith(".txt")) return URL.createObjectURL(new Blob([b64ToBuffer(await this.get(file))], { type: "audio/ogg" }));
       return new URL(file.split("/").map(encodeURIComponent).join("/"), base).href;
     },
+    findSound: (name) => findTracks(new URL(encodeURIComponent(name), base).href),
   };
 }
 function filesSource(files) {
@@ -1202,58 +1210,125 @@ function filesSource(files) {
       if (!f) throw new Error("not among the chosen files");
       return URL.createObjectURL(file.endsWith(".txt") ? new Blob([b64ToBuffer(await f.text())], { type: "audio/ogg" }) : f);
     },
+    findSound: async (name) => pickedTracks(SOUND_FILES.map(([end]) => byName.get(name + end)).filter(Boolean)),
   };
 }
 
 // ---------------------------------------------------------------- sound
-// One .ogg for the whole clip or film, in the clip's own time (Encode/jyvenc/sound.py). The
+// One soundtrack for the whole clip or film, in the clip's own time (Encode/jyvenc/sound.py),
+// as a regular file and low ones for slow connections. The
 // picture follows the sound: advance() says how far to move on, a touch more or less than the
 // clock says when the two drift apart. The sound itself only jumps when the position does.
 // Outside SOUND_SPEED it is silent, as speech and music stop making sense there.
 const SOUND_SPEED = [0.8, 1.2];
 const sound = {
-  el: null, url: "", ready: false, synced: false, blocked: false, shift: 0, waiting: 0, settle: 0, retryAt: 0,
+  // one plays while the other loads. Always the same two, because Safari allows sound per
+  // element, once a click has touched it (prime)
+  pool: [new Audio(), new Audio()],
+  tracks: [], guess: false, el: null, track: null, ready: false, next: null, choice: "auto", low: false,
+  synced: false, blocked: false, shift: 0, waiting: 0, settle: 0, retryAt: 0, stalled: 0, changed: 0,
   close() {
-    if (this.el) { this.el.pause(); this.el.removeAttribute("src"); this.el.load(); }
-    if (this.url.startsWith("blob:")) URL.revokeObjectURL(this.url);
-    Object.assign(this, { el: null, url: "", ready: false, synced: false, waiting: 0, settle: 0, retryAt: 0 });
+    this.drop(this); this.drop(this.next);
+    Object.assign(this, { tracks: [], el: null, track: null, ready: false, next: null, low: false,
+                          synced: false, waiting: 0, settle: 0, retryAt: 0, stalled: 0, changed: 0 });
     this.show();
   },
-  // guess: the file may well not be there, so say nothing if it isn't
-  open(url, guess = false) {
+  drop(s) {
+    if (!s?.el) return;
+    s.stop.abort();
+    s.el.pause(); s.el.removeAttribute("src"); s.el.load();
+    if (s.url?.startsWith("blob:")) URL.revokeObjectURL(s.url);
+  },
+  // tracks: [{level: "high" / "low", codec, bytes, url: async () => address}], better ones first
+  // where there are several of a level. guess: they may well not be there, so say nothing if so
+  open(tracks, guess = false) {
     this.close();
-    const el = this.el = new Audio();
-    this.url = url;
+    const probe = new Audio();
+    this.guess = guess;
+    this.tracks = tracks.filter((t) => probe.canPlayType(`audio/ogg; codecs="${t.codec}"`));
+    if (tracks.length && !this.tracks.length)
+      setStatus("This browser can't play Ogg sound, so this plays without it (Safari can from version 18.4).", true);
+    this.low = this.choice === "low" || (this.choice === "auto" && !!navigator.connection?.saveData);
+    this.fill();
+    this.pick();
+  },
+  has(level) { return this.tracks.some((t) => t.level === level); },
+  // change over to the level that is wanted now
+  pick() {
+    const want = this.low ? "low" : "high";
+    const t = this.tracks.find((t) => t.level === want) || this.tracks[0];
+    if (!t || t === this.next?.track) return;
+    this.drop(this.next); this.next = null;
+    if (t !== this.track) this.start(t);
+  },
+  // load a track; what plays now goes on until it is ready
+  async start(track) {
+    const el = this.pool.find((e) => e !== this.el), stop = new AbortController(), { signal } = stop;
+    const next = this.next = { el, track, url: "", stop };
+    const current = () => this.next === next || this.track === track && this.el === el;
+    const failed = () => {
+      if (!current()) return;
+      this.tracks = this.tracks.filter((t) => t !== track);
+      if (this.next === next) { this.drop(next); this.next = null; }
+      else { this.drop(this); this.el = null; this.track = null; this.ready = false; }
+      if (!this.tracks.length && !this.guess) setStatus("The sound didn't load, so this plays without it.", true);
+      this.fill();
+      this.pick();                                  // another one of them, if there is
+    };
     el.preload = "auto";
     el.preservesPitch = true;
-    el.volume = $("volume").value / 100;
-    el.muted = $("mute").getAttribute("aria-pressed") === "true";
-    const failed = async () => {
-      if (this.el !== el) return;
-      const canPlay = !!el.canPlayType('audio/ogg; codecs="vorbis"');
-      this.close();
-      if (guess && (canPlay || !(await fetch(url, { method: "HEAD" }).catch(() => null))?.ok)) return;
-      setStatus(canPlay ? "The sound didn't load, so this plays without it."
-        : "This browser can't play Ogg sound, so this plays without it (Safari can from version 18.4).", true);
-    };
-    el.addEventListener("error", failed);
+    el.addEventListener("error", failed, { signal });
     el.addEventListener("loadedmetadata", async () => {
-      if (this.el !== el) return;
+      if (!current()) return;
       const end = el.seekable.length ? el.seekable.end(el.seekable.length - 1) : 0;
-      if (!url.startsWith("blob:") && (!isFinite(el.duration) || end < el.duration - 1)) {
+      if (!next.url.startsWith("blob:") && (!isFinite(el.duration) || end < el.duration - 1)) {
         // the server only sends whole files, and then jumping doesn't work: fetch it first
+        next.partial = true;
         try {
-          const r = await fetch(url);
+          const r = await fetch(next.url);
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const blob = await r.blob();
-          if (this.el === el) this.open(URL.createObjectURL(blob));
+          if (current()) { next.partial = false; el.src = next.url = URL.createObjectURL(blob); }
         } catch (e) { failed(); }
         return;
       }
-      this.ready = true;
+      const at = this.at(time);
+      if (at > 0.03 && at < el.duration) el.currentTime = at;       // so that part is there at the change
+    }, { signal });
+    el.addEventListener("canplay", () => {
+      if (this.next !== next || next.partial) return;
+      const old = { el: this.el, url: this.url, stop: this.stop };
+      this.next = null;
+      Object.assign(this, { el, track, stop, url: next.url, ready: true, synced: false, waiting: 0, retryAt: 0 });
+      this.drop(old);
+      el.volume = $("volume").value / 100;
+      el.muted = $("mute").getAttribute("aria-pressed") === "true";
       this.show();
-    });
-    el.src = url;
+    }, { signal });
+    try {
+      const url = await track.url();
+      if (current()) el.src = next.url = url;
+      else if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+    } catch (e) { failed(); }
+  },
+  choose(choice) {
+    this.choice = choice;
+    if (choice !== "auto") this.low = choice === "low";
+    this.changed = 0;
+    $("sound-level").value = choice;
+    this.pick(); this.show();
+  },
+  // Auto: the low one when the connection has little to spare for the regular one, or it stalled
+  auto(now) {
+    if (this.choice !== "auto" || !this.has("low") || !this.has("high") || !this.ready) return;
+    const high = this.tracks.find((t) => t.level === "high");
+    const need = (high.bytes || 0) / this.el.duration;              // bytes per second
+    const slow = navigator.connection?.saveData || (netRate && netRate < 6 * need) || (this.stalled && now - this.stalled < 60000);
+    const fast = !slow && (!netRate || netRate > 12 * need);
+    if (this.low ? fast && now - this.changed > 20000 : slow) {
+      this.low = !this.low; this.changed = now;
+      this.pick(); this.show();
+    }
   },
   inRange: () => speed >= SOUND_SPEED[0] - 1e-3 && speed <= SOUND_SPEED[1] + 1e-3,
   at(t) { const st = sliceTimeOf(media.h, t); return media.soundAt ? media.soundAt(st) : st; },
@@ -1266,7 +1341,9 @@ const sound = {
     });
   },
   // browsers allow sound only after a click or a key: called from those
+  primed: false,
   unblock() {
+    if (!this.primed) for (const e of this.pool) if (e !== this.el && e !== this.next?.el) { e.load(); this.primed = true; }
     if (!this.blocked) return;
     this.blocked = false; this.synced = false;
     if (this.ready) this.play();
@@ -1293,6 +1370,7 @@ const sound = {
     if (el.seeking || el.readyState < 3) {
       // the picture waits for the sound, but not for ever
       this.waiting ||= now; this.settle = 0;
+      if (now - this.waiting > 1500 && !this.low) this.stalled = now;
       if (now - this.waiting < 5000) return 0;
       this.waiting = 0; this.retryAt = now + 10000;
       return step;
@@ -1308,12 +1386,40 @@ const sound = {
     $("sound-group").hidden = !this.ready;
     $("sound-out").textContent = this.blocked ? "click anywhere to turn it on"
       : $("mute").getAttribute("aria-pressed") === "true" ? "muted"
-      : !this.inRange() ? `silent below ${SOUND_SPEED[0]}× and above ${SOUND_SPEED[1]}×` : `${$("volume").value}%`;
+      : !this.inRange() ? `silent below ${SOUND_SPEED[0]}× and above ${SOUND_SPEED[1]}×` : `${$("volume").value}%`
+        + ($("sound-level").hidden ? "" : `, ${this.track?.level === "low" ? "low" : "high"}`);
+  },
+  fill() {
+    const name = (level) => {
+      const t = this.tracks.find((t) => t.level === level);
+      const about = level === "low" ? "Low: mono" : "High: stereo";
+      return about + (t.bytes ? ` · ${kb(t.bytes)}` : "");
+    };
+    $("sound-level").hidden = !(this.has("high") && this.has("low"));
+    if (!$("sound-level").hidden)
+      $("sound-level").innerHTML = `<option value="auto">Auto: by download speed</option>
+        <option value="high">${name("high")}</option><option value="low">${name("low")}</option>`;
+    $("sound-level").value = this.choice;
   },
 };
 
 // the sound that goes with a file name: clip.jyvw and clip_low25_4bit.jyvw have clip.ogg
-const soundName = (file) => file.replace(/(_low\d+(_(\d+bit|mixed))?)?\.(jyvw|jyvwlist)(\.txt)?$/, "") + ".ogg";
+const soundBase = (file) => file.replace(/(_low\d+(_(\d+bit|mixed))?)?\.(jyvw|jyvwlist)(\.txt)?$/, "");
+// what the encoder can have written for it, and what those files are (KINDS in sound.py)
+const SOUND_FILES = [[".ogg", "high", "vorbis"], ["_low.opus", "low", "opus"], ["_low.ogg", "low", "vorbis"]];
+// sound files picked from disk, by the ends of their names
+const pickedTracks = (files) => SOUND_FILES.flatMap(([end, level, codec], k) => files
+  .filter((f) => f.name.toLowerCase().endsWith(end) && !(k === 0 && f.name.toLowerCase().endsWith("_low.ogg")))
+  .slice(0, 1).map((f) => ({ level, codec, bytes: f.size, url: async () => URL.createObjectURL(f) })));
+// the ones that are there on the server
+async function findTracks(base) {
+  const all = await Promise.all(SOUND_FILES.map(async ([end, level, codec]) => {
+    const url = base + end, r = await fetch(url, { method: "HEAD" }).catch(() => null);
+    if (!r?.ok || (r.headers.get("content-type") || "").startsWith("text/html")) return null;
+    return { level, codec, bytes: +r.headers.get("content-length") || 0, url: async () => url };
+  }));
+  return all.filter(Boolean);
+}
 
 // ---------------------------------------------------------------- UI state
 const $ = (id) => document.getElementById(id);
@@ -1470,18 +1576,22 @@ async function loadUrl(url, name) {
     const buf = url.endsWith(".txt") ? b64ToBuffer(await r.text()) : await r.arrayBuffer();
     await loadBuffer(buf, name);
     const at = new URL(url, location.href);
-    if (/\.jyvw$/.test(at.pathname)) { at.pathname = soundName(at.pathname); sound.open(at.href, true); }
+    if (/\.jyvw$/.test(at.pathname)) {
+      const m = media, tracks = await findTracks(at.origin + soundBase(at.pathname));
+      if (media === m) sound.open(tracks, true);
+    }
   } catch (e) { fail(e); }
 }
 
-// the sound a stream or list names, or else the .ogg named like the list
+// the sound a stream or list names, or else the files named like the list
 async function openSound(man, source, listName) {
-  const m = media, guess = !man.sound;
-  if (guess && !listName) return;
-  try {
-    const url = await source.soundUrl(man.sound || soundName(listName));
-    if (media === m) sound.open(url, guess); else if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-  } catch (e) { if (!guess) setStatus(`The sound (${man.sound}) didn't load: ${e.message || e}`, true); }
+  const m = media;
+  let tracks = [];
+  if (man.sound) {
+    const named = Array.isArray(man.sound) ? man.sound : [{ file: man.sound, level: "high", codec: "vorbis" }];
+    tracks = named.map((e) => ({ ...e, url: () => source.soundUrl(e.file) }));
+  } else if (listName) tracks = await source.findSound(soundBase(listName));
+  if (media === m) sound.open(tracks, !man.sound);
 }
 
 async function openStream(man, source, name, listName = "") {
@@ -1525,10 +1635,10 @@ async function loadStreamFolder(files) {
 
 // a .jyvw, or a .jyvwlist together with the files it lists
 async function loadFiles(files) {
-  const list = Array.from(files), ogg = list.find((f) => /\.ogg$/i.test(f.name));
-  const file = list.find((f) => f !== ogg && !f.name.endsWith(".jyvwlist"));
-  if (ogg && list.length === 1) {                  // sound for what is playing
-    if (media && span() > 0) { sound.open(URL.createObjectURL(ogg)); setStatus(`Sound: ${ogg.name}`); }
+  const list = Array.from(files), isSound = (f) => /\.(ogg|opus)$/i.test(f.name), oggs = list.filter(isSound);
+  const file = list.find((f) => !isSound(f) && !f.name.endsWith(".jyvwlist"));
+  if (oggs.length && oggs.length === list.length) {                  // sound for what is playing
+    if (media && span() > 0) { sound.open(pickedTracks(oggs)); setStatus(`Sound: ${oggs.map((f) => f.name).join(", ")}`); }
     else fail(new Error("Open the video first, then its sound."));
     return;
   }
@@ -1536,7 +1646,7 @@ async function loadFiles(files) {
   if (!file) { if (list.length) fail(new Error("Choose the .jyvwlist together with the .jyvw files it lists, or open the whole folder.")); return; }
   try {
     await loadBuffer(await file.arrayBuffer(), file.name);
-    if (ogg) sound.open(URL.createObjectURL(ogg));
+    if (oggs.length) sound.open(pickedTracks(oggs));
     const own = $("own-option");
     own.hidden = false; own.textContent = `Your file: ${file.name}`; own.value = "";
     $("clip").value = "";
@@ -1582,7 +1692,11 @@ stage.addEventListener("drop", (e) => {
 });
 $("play").addEventListener("click", () => setPlaying(!playing));
 document.addEventListener("keydown", (e) => {
-  if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.target instanceof HTMLInputElement && e.target.type === "text") && !(e.target instanceof HTMLSelectElement)) $("mute").click();
+  if ((e.code === "KeyM" || e.code === "KeyV") && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.target instanceof HTMLInputElement && e.target.type === "text") && !(e.target instanceof HTMLSelectElement)) {
+    if (e.code === "KeyV" && e.shiftKey) {
+      if (!$("sound-level").hidden) sound.choose(sound.track?.level === "low" ? "high" : "low");
+    } else $("mute").click();
+  }
   if (e.code === "Space" && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLSelectElement)) {
     e.preventDefault(); if (media && span() > 0) setPlaying(!playing);
   }
@@ -1592,6 +1706,7 @@ $("volume").addEventListener("input", (e) => {
   if (sound.el) sound.el.volume = e.target.value / 100;
   if ($("mute").getAttribute("aria-pressed") === "true") $("mute").click(); else sound.show();
 });
+$("sound-level").addEventListener("change", (e) => sound.choose(e.target.value));
 $("mute").addEventListener("click", () => {
   const off = $("mute").getAttribute("aria-pressed") !== "true";
   $("mute").setAttribute("aria-pressed", String(off));
@@ -1671,6 +1786,7 @@ function frame(now) {
       }
     }
     if (!going) sound.pause();
+    sound.auto(now);
     if (dt > 0) fpsAvg = fpsAvg ? fpsAvg * 0.95 + 0.05 / dt : 1 / dt;
     const f = $("fps"); if (f && Math.round(now / 250) % 2 === 0) f.textContent = `${fpsAvg.toFixed(0)} fps`;
   }

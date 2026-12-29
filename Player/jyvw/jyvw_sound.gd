@@ -1,13 +1,17 @@
 class_name JyvwSound
 extends Node
-## The soundtrack of what is playing: one .ogg (Ogg Vorbis) for the whole clip or film, in its
-## own time (written by Encode/jyvenc/sound.py). The picture follows the sound: the player asks
+## The soundtrack of what is playing: one file for the whole clip or film, in its own time, and
+## a low mono one beside it (written by Encode/jyvenc/sound.py). The picture follows the sound: the player asks
 ## advance() how far to move on each frame, which is a touch more or less than the clock says
 ## when the two drift apart. The sound itself only jumps when the position does.
 ##
 ## It keeps its pitch at other speeds, and is silent outside min_speed .. max_speed.
 
 const BUS := "JyvwSound"
+## What Godot can load while running. When it can load Opus too: add "opus" here and load it in
+## _start(). The encoder already writes those files, and lists them before the low Vorbis ones.
+const CODECS := ["vorbis"]
+const FILES := [[".ogg", "high", "vorbis"], ["_low.opus", "low", "opus"], ["_low.ogg", "low", "vorbis"]]
 const FFT := 2048
 const OVERSAMPLING := 4
 
@@ -21,7 +25,13 @@ var on := true:
 		_set_volume()
 var min_speed := 0.8
 var max_speed := 1.2
-var path := ""                     ## the file that is loaded or loading, "" = none
+var low := false:                  ## play the low mono file, when there is one
+	set(v):
+		if v != low:
+			low = v
+			_pick()
+var files := {}                    ## the files there are, see find()
+var path := ""                     ## the file that plays or is loading, "" = none
 var error := ""
 
 var _out := AudioStreamPlayer.new()
@@ -35,33 +45,46 @@ var _latency := 0.0
 var _pitch: AudioEffectPitchShift
 
 
-## The sound file for a .jyvw, a .jyvwlist or a folder, or "".
-static func find(what: String) -> String:
+## The sound files for a .jyvw, a .jyvwlist or a folder: {"high": path, "low": path}, with only
+## those that are there and can be played.
+static func find(what: String) -> Dictionary:
 	if what.is_empty():
-		return ""
+		return {}
 	if DirAccess.dir_exists_absolute(what):
 		var man = _json(what.path_join("manifest.json"))
 		if man.has("sound"):
-			return _there(what.path_join(str(man.sound)))
-		var own := what.path_join(what.simplify_path().get_file() + ".ogg")
-		if FileAccess.file_exists(own):
+			return _named(man.sound, what)
+		var own := _beside(what.path_join(what.simplify_path().get_file()))
+		if not own.is_empty():
 			return own
 		# the folder was renamed: its only .ogg, unless that belongs to one of its clips
-		var oggs := Array(DirAccess.get_files_at(what)).filter(func(f): return f.get_extension().to_lower() == "ogg")
+		var oggs := Array(DirAccess.get_files_at(what)).filter(func(f): return f.get_extension().to_lower() == "ogg" and not f.ends_with("_low.ogg"))
 		if oggs.size() == 1 and (FileAccess.file_exists(what.path_join("scenes.json"))
 				or not FileAccess.file_exists(what.path_join(oggs[0].get_basename() + ".jyvw"))):
-			return what.path_join(oggs[0])
-		return ""
+			return _beside(what.path_join(oggs[0]).get_basename())
+		return {}
 	if what.get_extension().to_lower() == "jyvwlist":
 		var list = _json(what)
 		if list.has("sound"):
-			return _there(what.get_base_dir().path_join(str(list.sound)))
-		return _there(what.get_basename() + ".ogg")
-	return _there(what.get_base_dir().path_join(JyvwFile.original_name(what.get_file()).get_basename() + ".ogg"))
+			return _named(list.sound, what.get_base_dir())
+		return _beside(what.get_basename())
+	return _beside(what.get_base_dir().path_join(JyvwFile.original_name(what.get_file()).get_basename()))
 
 
-static func _there(file_path: String) -> String:
-	return file_path if FileAccess.file_exists(file_path) else ""
+## The files a list or manifest names: [{file, level, codec}], or just the name of one.
+static func _named(sound, dir: String) -> Dictionary:
+	var out := {}
+	for e in sound if sound is Array else [{"file": str(sound), "level": "high", "codec": "vorbis"}]:
+		var p := dir.path_join(str(e.file))
+		if CODECS.has(e.codec) and not out.has(e.level) and FileAccess.file_exists(p):
+			out[e.level] = p
+	return out
+
+
+## The files next to a clip or film. base: its path without the ending.
+static func _beside(base: String) -> Dictionary:
+	return _named(FILES.map(func(f): return {"file": base.get_file() + f[0], "level": f[1], "codec": f[2]}),
+		base.get_base_dir())
 
 
 static func _json(file_path: String) -> Dictionary:
@@ -90,14 +113,29 @@ func _ready() -> void:
 	_set_volume()
 
 
-## Load another sound in the background ("" = none).
-func open(file_path: String) -> void:
+## Load another sound in the background. what: see find(), {} = none.
+func open(what: Dictionary) -> void:
 	_out.stop()
 	_out.stream = null
 	_synced = false
-	path = file_path
+	files = what
+	path = ""
 	error = ""
-	_start()
+	_pick()
+
+
+func has_both() -> bool:
+	return files.has("high") and files.has("low")
+
+
+## Load the file for the level that is wanted. What plays now goes on until it is there.
+func _pick() -> void:
+	var want: String = files.get("low" if low else "high", "")
+	if want.is_empty() and not files.is_empty():
+		want = files.values()[0]
+	if want != path:
+		path = want
+		_start()
 
 
 func _start() -> void:
@@ -119,11 +157,17 @@ func _loaded(stream: AudioStreamOggVorbis) -> void:
 		return
 	if stream == null or stream.get_length() <= 0.0:
 		error = "can't play %s (it has to be Ogg Vorbis)" % path.get_file()
+		files = {} if files.size() < 2 else files.duplicate()
+		files.erase(files.find_key(path))
 		path = ""
+		if not files.is_empty():
+			_pick()                    # the other one
 		return
 	stream.loop = false
 	_length = stream.get_length()
-	_out.stream = stream
+	_out.stream = stream               # this stops the one before
+	_out.stream_paused = false
+	_synced = false
 
 
 func is_ready() -> bool:

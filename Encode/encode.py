@@ -2632,8 +2632,8 @@ def build_parser():
     g.add_argument("--sample-fps", type=float, default=0, help="fit on frames sampled at this rate (0 = every frame)")
     g.add_argument("--start", type=float, default=0, help="start time in seconds")
     g.add_argument("--seconds", type=float, default=0, help="max seconds to encode (0 = all)")
-    g.add_argument("--no-sound", dest="sound", action="store_false", help="don't save the video's sound as an .ogg "
-                   "file beside the output (sound.py can add it later)")
+    g.add_argument("--no-sound", dest="sound", action="store_false", help="don't save the video's sound "
+                   "beside the output (sound.py can add it later)")
     g.add_argument("--read-16bit", dest="read16", action="store_true", help="read the video at 16 bits per "
                    "channel and fit to that: smoother gradients and dark areas from 10-bit sources (Blu-ray "
                    "anime, HDR masters); takes twice the memory for frames. Video files only")
@@ -2978,11 +2978,11 @@ def main():
 
 
 def save_sound(a, fr, still, folder_mode):
-    """The video's sound as an .ogg beside the output. Never stops an encode."""
+    """The video's sound beside the output. Never stops an encode."""
     if not a.sound or still or os.path.isdir(a.input):
         return
     out = SND.beside(a.output)
-    if folder_mode and os.path.exists(out) and (a.only or a.resume):
+    if folder_mode and all(os.path.exists(p) for p in SND.all_files(out)) and (a.only or a.resume):
         return                      # made by an earlier run of the same film
     try:
         if not SND.extract(a.input, out, fr.duration, fr.fps, a.start, log=log):

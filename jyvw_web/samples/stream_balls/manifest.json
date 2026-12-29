@@ -56,5 +56,27 @@
    "blobs": 466
   }
  ],
- "sound": "sound.ogg.txt"
+ "sound": [
+  {
+   "file": "sound.ogg.txt",
+   "level": "high",
+   "codec": "vorbis",
+   "channels": 2,
+   "bytes": 27128
+  },
+  {
+   "file": "sound_low.opus.txt",
+   "level": "low",
+   "codec": "opus",
+   "channels": 1,
+   "bytes": 24924
+  },
+  {
+   "file": "sound_low.ogg.txt",
+   "level": "low",
+   "codec": "vorbis",
+   "channels": 1,
+   "bytes": 11255
+  }
+ ]
 }

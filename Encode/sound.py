@@ -9,9 +9,10 @@
     python sound.py film_stream/ film.mp4          # a stream.py folder
     python sound.py film.mp4 --tracks              # only list a video's sound tracks
 
-It writes one Ogg Vorbis file, which both players find by themselves: clip.ogg beside clip.jyvw,
-film/film.ogg in a scene folder, sound.ogg in a stream folder. A .jyvwlist beside it and a stream's
-manifest.json are told about it. New encodes save their sound without this (encode.py --no-sound
+It writes three files, which both players find by themselves: clip.ogg (Vorbis, stereo), and for
+slow connections clip_low.opus and clip_low.ogg (Opus and Vorbis, mono). They go beside clip.jyvw,
+as film/film.ogg and so on in a scene folder, and as sound.ogg and so on in a stream folder. A
+.jyvwlist beside them and a stream's manifest.json are told about them. New encodes save their sound without this (encode.py --no-sound
 leaves it out).
 """
 
@@ -61,7 +62,8 @@ def add(a):
     if stream:
         SND.add_to_stream(target, out)
         if info.get("encoding") == "base64":
-            os.remove(out)                      # it's in there as text
+            for path in SND.all_files(out):
+                os.remove(path)                 # they're in there as text
         return
     listed = os.path.splitext(out)[0] + ".jyvwlist"
     if os.path.exists(listed):
@@ -80,8 +82,9 @@ def main():
     p.add_argument("--tracks", action="store_true", help="only list the sound tracks of the video")
     p.add_argument("--start", type=float, default=None, help="where the clip starts in the video, in seconds: the "
                    "--start it was encoded with (a scene folder knows its own)")
-    p.add_argument("--quality", type=float, default=4.0, help="Ogg Vorbis quality, -1 to 10 (4 = about 128 kbit/s)")
-    p.add_argument("--force", action="store_true", help="replace an .ogg file that this tool didn't make")
+    p.add_argument("--quality", type=float, default=4.0, help="quality of the stereo file, -1 to 10 (4 = about "
+                   "128 kbit/s). The low ones stay as they are")
+    p.add_argument("--force", action="store_true", help="replace sound files that this tool didn't make")
     a = p.parse_args()
     try:
         if a.tracks:

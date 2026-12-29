@@ -57,15 +57,21 @@ The player reads both.
 
 ## Sound
 
-- A single `clip.jyvw` plays with `clip.ogg` if there is one beside it on the server. To play from
-  disk, choose or drop both files together, or drop the `.ogg` on a clip that is playing.
-- A `manifest.json` or `.jyvwlist` names its sound file (`"sound": "film.ogg"`), one for the whole film.
-  A list without that line plays the `.ogg` with its own name, if there is one.
+- A single `clip.jyvw` plays with `clip.ogg` if there is one beside it on the server, or the low
+  versions `clip_low.opus` and `clip_low.ogg`. To play from disk, choose or drop the files
+  together, or drop the sound on a clip that is playing.
+- A `manifest.json` or `.jyvwlist` names its sound files, with their level and codec (`"sound"`), each for the whole
+  film. A list without that plays the files with its own name, if there are any.
 
 `encode.py`, `sound.py`, `stream.py` and `lowdetail.py` in `../Encode` write all of this.
 
+If there are both, a list under the volume chooses between high (stereo) and low (mono), and **Shift+V** jumps
+from one to the other. The change comes at the same moment of the film, once the other file is ready.
+**Auto** starts with the high one. It goes low when the download speed is under six times what the high one
+needs or the sound stalls, and back when there is plenty again. For low it plays Opus where the browser can.
+
 The picture follows the sound. Between 0.8x and 1.2x the sound follows the speed and keeps its pitch;
-outside that it is silent. **M** mutes. Browsers don't allow sound before the first click on a page, so until
+outside that it is silent. **M** or **V** mutes. Browsers don't allow sound before the first click on a page, so until
 then the picture plays without it. Safari plays Ogg from version 18.4.
 
 Servers that support range requests (nearly all do) let the browser fetch the sound as it plays. With
