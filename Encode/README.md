@@ -1021,7 +1021,11 @@ levels that are already there are skipped unless the original is newer (`--redo`
 
 The `.jyvwlist` file it writes (JSON, named after the folder or file) lists every original in
 playing order with its length and size, and each version's `level`, `file`, `bytes`, `blobs`,
-`bits` (blobs per colour precision), `db` and `ssim`.
+`bits` (blobs per colour precision), `db` and `ssim`. Both players can open it.
+
+To switch between the versions while playing, see
+[Player/README.md](../Player/README.md#low-detail-versions) (keys `,` `.` and `A`) and
+[jyvw_web/README.md](../jyvw_web/README.md#low-detail-versions) (the Version box).
 
 ---
 

@@ -117,6 +117,7 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 0; }
 .url-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin: 0; }
 .url-row input { min-width: 0; font: 400 12px var(--font-mono); color: var(--fg); background: var(--bg);
   border: 1px solid var(--line); border-radius: 7px; padding: 7px 8px; }
+#level-row:not([hidden]) { display: grid; gap: 8px; }
 .inline-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .inline-check input { accent-color: var(--accent); margin: 0; }
 .scrub-wrap { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -167,23 +168,28 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
           <option value="samples/flash_test.jyvw.txt">Flashes drawn as lighting · 14 s</option>
           <option value="stream:samples/stream_balls/manifest.json">Streamed: bouncing balls, 5 parts</option>
           <option value="stream:samples/stream_scenes/manifest.json">Streamed: three scenes, a part each</option>
+          <option value="stream:samples/levels/levels.jyvwlist">Three scenes with low-detail versions</option>
           <option value="" id="own-option" hidden>Your file</option>
         </select>
+        <div id="level-row" hidden>
+          <div class="label"><label for="level">Version</label><output id="level-now"></output></div>
+          <select id="level"></select>
+        </div>
         <div class="file-row">
           <label class="file-btn" for="file">Open .jyvw…</label>
-          <input type="file" id="file" accept=".jyvw">
+          <input type="file" id="file" accept=".jyvw,.jyvwlist" multiple>
           <small>or drop a file on the video</small>
         </div>
         <div class="file-row">
           <label class="file-btn" for="folder">Open stream folder…</label>
           <input type="file" id="folder" webkitdirectory multiple>
-          <small>a folder made by stream.py</small>
+          <small>made by stream.py or lowdetail.py</small>
         </div>
         <form class="url-row" id="stream-form">
-          <input type="url" id="stream-url" placeholder="https://…/manifest.json" aria-label="Stream manifest URL">
+          <input type="text" inputmode="url" id="stream-url" placeholder="…/manifest.json or ….jyvwlist" aria-label="Address of a stream manifest or .jyvwlist">
           <button type="submit">Stream</button>
         </form>
-        <label class="inline-check"><input type="checkbox" id="slow-net"> Simulate a slow connection (about 1 s per part)</label>
+        <label class="inline-check"><input type="checkbox" id="slow-net"> Simulate a slow connection (about 60 KB/s)</label>
         <p class="status" id="status" role="status"></p>
       </div>
 
@@ -922,9 +928,7 @@ function streamMedia(man, source, name) {
       onStreamChange();
       (async () => {
         try {
-          if (slowNet) await new Promise((r) => setTimeout(r, 900 + 400 * Math.random()));
-          let buf = await source.get(p.e.file);
-          if (typeof buf === "string") buf = b64ToBuffer(buf);
+          const buf = await fetchPart(source, p.e.file);
           downloaded += buf.byteLength;
           const clip = await parseJyvw(buf);
           p.gpu = makeGPU(clip);
@@ -961,14 +965,192 @@ function streamMedia(man, source, name) {
   return self;
 }
 
+// A .jyvwlist (written by lowdetail.py): files played one after another, each with smaller
+// low-detail versions of the same moment. Unlike a stream's parts, a file is only shown in
+// its own slot, so every file can be at a different version. In Auto the first file starts
+// at its smallest version; after that each one gets the biggest that the measured download
+// speed can keep up with, and a better one if there's time left before it has been played.
+const FULL = 100;
+const levelName = (v) => v >= FULL ? "Full" : `Low ${v}%`;
+
+function listMedia(list, source, name) {
+  if (list.format !== "jyvw-list" || !list.files?.length) throw new Error("That isn't a JyveWyve list (format should be jyvw-list).");
+  let start = 0;
+  const parts = list.files.map((f, i) => {
+    const variant = (level, e) => ({ level, file: e.file, bytes: e.bytes, state: "idle", gpu: null, used: 0, got: 0, t0: 0, abort: null });
+    const variants = [variant(FULL, f), ...(f.levels || []).map((e) => variant(e.level, e))].sort((a, b) => a.level - b.level);
+    const p = { i, start, length: f.length, variants };
+    start += f.length;
+    return p;
+  });
+  const f0 = list.files[0];
+  const h = { aspect: f0.aspect, fps: f0.fps, duration: start, loop: parts.length === 1 && !!f0.loop,
+              srcW: f0.source_size[0], srcH: f0.source_size[1] };
+  const LOOKAHEAD = 12, KEEP = 8, SPARE = 1.3;     // seconds, versions, times the bytes per second needed
+  let downloaded = 0, rate = 0, lastWant = "", stalledSince = 0;
+  const best = (p) => {                            // the version to draw now: the wanted one, else what there is
+    const ready = p.variants.filter((v) => v.state === "ready");
+    if (levelChoice === "auto") return ready.at(-1);
+    return ready.find((v) => v.level >= levelChoice) || ready.at(-1);
+  };
+  const usable = (p) => { const u = p.variants.filter((v) => v.state !== "error"); return u.length ? u : p.variants; };
+  const wanted = (p, urgent = false) => {
+    const u = usable(p);
+    if (levelChoice !== "auto") return u.find((v) => v.level >= levelChoice) || u.at(-1);
+    if (!rate) return u[0];
+    const secs = urgent ? 1 : Math.max(p.length / Math.max(speed, 0.25), 1);
+    return u.findLast((v) => v.bytes * SPARE <= rate * secs) || u[0];
+  };
+  const loadingOf = (p) => p.variants.find((v) => v.state === "loading");
+  const partAt = (t) => parts.findLast((p) => p.start <= t + 1e-6) || parts[0];
+  const measure = (v, bytes) => {
+    const now = bytes / Math.max((performance.now() - v.t0) / 1000, 0.002);
+    rate = rate ? 0.5 * (rate + now) : now;
+  };
+  const load = (p, v) => {
+    if (v.state !== "idle") return;
+    v.state = "loading"; v.got = 0; v.t0 = performance.now(); v.abort = new AbortController();
+    const { signal } = v.abort;
+    onStreamChange();
+    (async () => {
+      try {
+        const buf = await fetchPart(source, v.file, (n) => { v.got = n; }, signal);
+        signal.throwIfAborted();
+        measure(v, buf.byteLength);
+        downloaded += buf.byteLength;
+        const clip = await parseJyvw(buf);
+        signal.throwIfAborted();
+        v.gpu = makeGPU(clip); v.used = performance.now(); v.state = "ready";
+      } catch (err) {
+        if (signal.aborted) v.state = "idle";
+        else {
+          v.state = "error";
+          setTimeout(() => { if (v.state === "error") v.state = "idle"; }, 10000);     // then try it again
+          setStatus(`${v.file} didn't load: ${err.message || err}`, true);
+        }
+      } finally { dirty = true; onStreamChange(); }
+    })();
+  };
+  const drop = (v) => { v.abort.abort(); downloaded += v.got; };
+  const self = {
+    kind: "list", name, h, parts, n: list.files.reduce((a, f) => a + f.blobs, 0), G: 0,
+    bytes: list.files.reduce((a, f) => a + f.bytes, 0),
+    levels: [...new Set(parts.flatMap((p) => p.variants.map((v) => v.level)))].sort((a, b) => b - a),
+    sizeAt: (level) => parts.reduce((a, p) => a + (p.variants.find((v) => v.level >= level) || p.variants.at(-1)).bytes, 0),
+    get downloaded() { return downloaded; },
+    get rate() { return rate; },
+    shown: null,
+    active(t) {
+      const st = sliceTimeOf(h, t), p = partAt(st), v = best(p);
+      if (!v) return null;
+      v.used = performance.now();
+      if (self.shown !== v) { self.shown = v; onStreamChange(); }
+      return [{ gpu: v.gpu, t: Math.min(st - p.start, Math.max(p.length - 0.5 / Math.max(h.fps, 1e-6), 0)) }];
+    },
+    tick(t) {
+      const st = sliceTimeOf(h, t), cur = partAt(st), now = performance.now();
+      const ahead = [], ends = new Map();          // ends: seconds until each file has been played
+      let wait = 0;                                // seconds of playback until the file is needed
+      for (let k = 0; k < parts.length && wait < LOOKAHEAD; k++) {
+        const p = parts[(cur.i + k) % parts.length];
+        ahead.push(p);
+        wait += (k ? p.length : p.start + p.length - st) / Math.max(speed, 0.05);
+        ends.set(p, wait);
+      }
+      // a download nobody waits for any more (after a jump, or another version was picked)
+      const want = `${levelChoice}/${cur.i}`;
+      if (want !== lastWant) {
+        lastWant = want;
+        for (const p of parts) {
+          const v = loadingOf(p);
+          if (v && (!ahead.includes(p) || (levelChoice !== "auto" && best(p) && v !== wanted(p)))) drop(v);
+        }
+      }
+      if (!best(cur)) {
+        // playback is waiting: this file comes first, and in Auto a big version that crawls
+        // is given up for the smallest
+        stalledSince ||= now;
+        const v = loadingOf(cur);
+        if (!v) {
+          for (const p of parts) { const w = loadingOf(p); if (w && !w.abort.signal.aborted) drop(w); }
+          load(cur, wanted(cur, true));
+        } else if (levelChoice === "auto" && now - stalledSince > 700 && v !== usable(cur)[0] && v.bytes - v.got > usable(cur)[0].bytes) {
+          rate = Math.min(rate || Infinity, v.got / ((now - v.t0) / 1000));
+          drop(v);
+          load(cur, usable(cur)[0]);
+        }
+      } else {
+        stalledSince = 0;
+        if (!parts.some(loadingOf)) {
+          // something for every file ahead first, then better versions while there's time
+          const missing = ahead.find((p) => !best(p));
+          if (missing) load(missing, wanted(missing));
+          else {
+            const round = ahead.length === parts.length;       // short enough to come round again
+            for (const p of ahead) {
+              const b = best(p);
+              let v = wanted(p);
+              if (levelChoice === "auto") {
+                const secs = Math.max(round ? LOOKAHEAD : ends.get(p), 0);
+                v = usable(p).findLast((x) => x.level > b.level && x.bytes * SPARE <= rate * secs);
+              }
+              if (v && v !== b && v.state === "idle") { load(p, v); break; }
+            }
+          }
+        }
+      }
+      const spare = parts.flatMap((p) => p.variants.filter((v) => v.state === "ready" && !(ahead.includes(p) && v === best(p))));
+      if (spare.length > KEEP) {
+        spare.sort((a, b) => a.used - b.used);
+        for (const v of spare.slice(0, spare.length - KEEP)) { v.gpu.dispose(); v.gpu = null; v.state = "idle"; }
+        onStreamChange();
+      }
+    },
+    buffered() {
+      return parts.map((p) => ({ start: p.start, length: p.length, state: best(p) ? "ready" : loadingOf(p) ? "loading" : "idle" }));
+    },
+    dispose() {
+      for (const p of parts) for (const v of p.variants) { v.abort?.abort(); if (v.gpu) v.gpu.dispose(); }
+    },
+  };
+  return self;
+}
+
+// one file as an ArrayBuffer, whichever way it is stored. onBytes(n) is told how much of it
+// has arrived so far.
+async function fetchPart(source, file, onBytes = () => {}, signal = undefined) {
+  const slow = slowNet;
+  let buf = await source.get(file, slow ? () => {} : onBytes, signal);
+  if (typeof buf === "string") buf = b64ToBuffer(buf);
+  // the slow connection: all downloads together get SLOW_RATE bytes per second
+  for (let n = 0; slow && slowNet && n < buf.byteLength && !signal?.aborted; n += SLOW_RATE / 10) {
+    slowUntil = Math.max(slowUntil, performance.now()) + 100;
+    await new Promise((r) => setTimeout(r, slowUntil - performance.now()));
+    onBytes(Math.min(n + SLOW_RATE / 10, buf.byteLength));
+  }
+  return buf;
+}
+const SLOW_RATE = 60 * 1024;
+let slowUntil = 0;
+
 // where stream files come from: a URL folder, or files picked from disk
 function urlSource(manifestUrl) {
   const base = new URL(".", new URL(manifestUrl, location.href));
   return {
-    async get(file) {
-      const r = await fetch(new URL(file, base));
+    async get(file, onBytes = () => {}, signal = undefined) {
+      // names can hold characters that mean something in an address (# or ?)
+      const r = await fetch(new URL(file.split("/").map(encodeURIComponent).join("/"), base), { signal });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return file.endsWith(".txt") ? await r.text() : await r.arrayBuffer();
+      const text = file.endsWith(".txt"), chunks = [];
+      let n = 0;
+      for (const reader = r.body.getReader(); ;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value); n += value.length;
+        onBytes(text ? n * 0.75 : n);
+      }
+      const all = new Blob(chunks);
+      return text ? all.text() : all.arrayBuffer();
     },
   };
 }
@@ -977,7 +1159,7 @@ function filesSource(files) {
   return {
     async get(file) {
       const f = byName.get(file.split("/").pop());
-      if (!f) throw new Error("not in the chosen folder");
+      if (!f) throw new Error("not among the chosen files");
       return file.endsWith(".txt") ? await f.text() : await f.arrayBuffer();
     },
   };
@@ -988,6 +1170,7 @@ const $ = (id) => document.getElementById(id);
 const stage = $("stage"), overlay = $("overlay"), statusEl = $("status");
 let media = null, playing = true, time = 0, lastNow = performance.now();
 let speed = 1, scale = 1, scrubbing = false, dirty = true, fpsAvg = 0, slowNet = false, buffering = false;
+let levelChoice = "auto";        // which version of a list's files to play: "auto" or a level (100 = full)
 
 const logMap = (v, lo, hi) => lo * Math.pow(hi / lo, v / 1000);
 const logInv = (x, lo, hi) => Math.round(1000 * Math.log(x / lo) / Math.log(hi / lo));
@@ -1010,7 +1193,12 @@ function fillInfo() {
     ["Length", h.duration > 0 ? `${h.duration.toFixed(2)} s` + (h.loop ? ", loops" : "") : "single frame"],
     ["Source rate", h.fps > 0 ? `${h.fps.toFixed(2)} fps` : "–"],
   ];
-  if (media.kind === "stream") {
+  if (media.kind === "list") {
+    rows.push(["Files", `<span id="parts-info">${media.parts.length}</span>`],
+              ["Blobs", `${media.n.toLocaleString()} at full detail`],
+              ["Downloaded", `<span id="dl-info">–</span>`],
+              ["Download speed", `<span id="rate-info">–</span>`]);
+  } else if (media.kind === "stream") {
     rows.push(["Parts", `<span id="parts-info">${media.parts.length}</span>`],
               ["Blobs", media.n.toLocaleString()],
               ["Downloaded", `<span id="dl-info">–</span>`]);
@@ -1028,18 +1216,21 @@ function fillInfo() {
 // buffer bar under the scrubber and the stream lines in the panel
 function onStreamChange() {
   const bar = $("bufbar");
-  if (!media || media.kind !== "stream") { bar.hidden = true; return; }
+  if (!media || media.kind === "file") { bar.hidden = true; return; }
   bar.hidden = false;
   const d = Math.max(span(), 1e-6);
   bar.innerHTML = media.buffered().map((b) =>
     `<span class="buf ${b.state}" style="left:${(100 * b.start / d).toFixed(3)}%;width:${(100 * b.length / d).toFixed(3)}%"></span>`
   ).join("");
-  const ready = media.parts.filter((p) => p.state === "ready").length;
-  const load = media.parts.filter((p) => p.state === "loading").length;
+  const ready = media.buffered().filter((p) => p.state === "ready").length;
+  const load = media.buffered().filter((p) => p.state === "loading").length;
   const pi = $("parts-info");
   if (pi) pi.textContent = `${media.parts.length} (${ready} in memory${load ? `, ${load} loading` : ""})`;
   const dl = $("dl-info");
-  if (dl) dl.textContent = `${kb(media.downloaded)} of ${kb(media.bytes)}`;
+  if (dl) dl.textContent = media.kind === "list" ? kb(media.downloaded) : `${kb(media.downloaded)} of ${kb(media.bytes)}`;
+  const ri = $("rate-info");
+  if (ri) ri.textContent = media.rate ? `${kb(media.rate)}/s` : "–";
+  if (media.kind === "list") $("level-now").textContent = media.shown ? `playing: ${levelName(media.shown.level)}` : "";
 }
 
 function layout() {
@@ -1084,13 +1275,23 @@ function setPlaying(p) {
   $("play").setAttribute("aria-label", p ? "Pause" : "Play");
 }
 
+// the Version list: only there when the clip has versions
+function fillLevels() {
+  const levels = media.levels || [];
+  $("level-row").hidden = levels.length < 2;
+  if (!levels.includes(levelChoice)) levelChoice = "auto";
+  $("level").innerHTML = `<option value="auto">Auto: by download speed</option>` + levels.map((v) =>
+    `<option value="${v}">${levelName(v)} · ${kb(media.sizeAt(v))}</option>`).join("");
+  $("level").value = String(levelChoice);
+}
+
 function setMedia(m) {
   if (media) media.dispose();
   media = m;
   time = 0;
   const still = m.h.duration <= 0;
   $("scrub").disabled = still; $("play").disabled = still;
-  fillInfo(); layout(); updateTime(0);
+  fillLevels(); fillInfo(); layout(); updateTime(0);
   dirty = true;
 }
 
@@ -1114,6 +1315,13 @@ async function loadUrl(url, name) {
 }
 
 async function openStream(man, source, name) {
+  if (man.format === "jyvw-list") {
+    const m = listMedia(man, source, name);
+    setMedia(m);
+    setOverlay("Buffering…");
+    setStatus(`${name}: ${m.parts.length} file${m.parts.length > 1 ? "s" : ""}, versions: ${m.levels.map(levelName).join(", ")}`);
+    return;
+  }
   setMedia(streamMedia(man, source, name));
   setOverlay("Buffering…");
   setStatus(`${name}: streaming ${man.parts.length} parts (${kb(man.bytes)} in all); playback starts once the first part arrives`);
@@ -1133,18 +1341,21 @@ async function loadStreamUrl(url, name) {
 async function loadStreamFolder(files) {
   try {
     const list = Array.from(files);
-    const mf = list.find((f) => f.name === "manifest.json");
-    if (!mf) throw new Error("That folder has no manifest.json. Make one with: python stream.py film.jyvw film_stream/");
+    const mf = list.find((f) => f.name === "manifest.json") || list.find((f) => f.name.endsWith(".jyvwlist"));
+    if (!mf) throw new Error("That has no manifest.json (python stream.py film.jyvw film_stream/) or .jyvwlist (python lowdetail.py film.jyvw).");
     const man = JSON.parse(await mf.text());
-    await openStream(man, filesSource(list), (mf.webkitRelativePath || "").split("/")[0] || "stream folder");
+    await openStream(man, filesSource(list), (mf.webkitRelativePath || "").split("/")[0] || mf.name);
     const own = $("own-option");
-    own.hidden = false; own.textContent = `Your stream: ${man.title || "folder"}`; own.value = "";
+    own.hidden = false; own.textContent = `Your stream: ${man.title || mf.name}`; own.value = "";
     $("clip").value = "";
   } catch (e) { fail(e); }
 }
 
-async function loadFile(file) {
-  if (!file) return;
+// a .jyvw, or a .jyvwlist together with the files it lists
+async function loadFiles(files) {
+  const list = Array.from(files), file = list.find((f) => !f.name.endsWith(".jyvwlist"));
+  if (list.length > 1 && list.some((f) => f.name.endsWith(".jyvwlist"))) return loadStreamFolder(list);
+  if (!file) { if (list.length) fail(new Error("Choose the .jyvwlist together with the .jyvw files it lists, or open the whole folder.")); return; }
   try {
     await loadBuffer(await file.arrayBuffer(), file.name);
     const own = $("own-option");
@@ -1167,7 +1378,7 @@ $("clip").addEventListener("change", (e) => {
   if (v.startsWith("stream:")) loadStreamUrl(v.slice(7), opt.textContent);
   else loadUrl(v, opt.textContent);
 });
-$("file").addEventListener("change", (e) => { loadFile(e.target.files[0]); e.target.value = ""; });
+$("file").addEventListener("change", (e) => { loadFiles(e.target.files); e.target.value = ""; });
 $("folder").addEventListener("change", (e) => { loadStreamFolder(e.target.files); e.target.value = ""; });
 $("stream-form").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -1175,11 +1386,15 @@ $("stream-form").addEventListener("submit", (e) => {
   if (url) loadStreamUrl(url, url);
 });
 $("slow-net").addEventListener("change", (e) => { slowNet = e.target.checked; });
+$("level").addEventListener("change", (e) => {
+  levelChoice = e.target.value === "auto" ? "auto" : +e.target.value;
+  dirty = true;
+});
 stage.addEventListener("dragover", (e) => { e.preventDefault(); stage.classList.add("dragging"); });
 stage.addEventListener("dragleave", () => stage.classList.remove("dragging"));
 stage.addEventListener("drop", (e) => {
   e.preventDefault(); stage.classList.remove("dragging");
-  loadFile(e.dataTransfer.files[0]);
+  loadFiles(e.dataTransfer.files);
 });
 $("play").addEventListener("click", () => setPlaying(!playing));
 document.addEventListener("keydown", (e) => {

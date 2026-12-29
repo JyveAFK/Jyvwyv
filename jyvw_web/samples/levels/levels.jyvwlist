@@ -1,0 +1,138 @@
+{
+ "format": "jyvw-list",
+ "version": 1,
+ "files": [
+  {
+   "file": "scene_001.jyvw.txt",
+   "length": 1.25,
+   "fps": 24.0,
+   "aspect": 0.5625,
+   "source_size": [
+    320,
+    180
+   ],
+   "loop": false,
+   "bytes": 19247,
+   "blobs": 445,
+   "bits": {
+    "16": 445
+   },
+   "levels": [
+    {
+     "level": 50,
+     "file": "scene_001_low50.jyvw.txt",
+     "bytes": 8485,
+     "blobs": 445,
+     "bits": {
+      "4": 299,
+      "8": 146
+     },
+     "db": 45.31,
+     "ssim": 0.9948,
+     "colour": "mixed"
+    },
+    {
+     "level": 20,
+     "file": "scene_001_low20.jyvw.txt",
+     "bytes": 3564,
+     "blobs": 162,
+     "bits": {
+      "4": 99,
+      "8": 63
+     },
+     "db": 33.18,
+     "ssim": 0.9285,
+     "colour": "mixed"
+    }
+   ]
+  },
+  {
+   "file": "scene_002.jyvw.txt",
+   "length": 1.25,
+   "fps": 24.0,
+   "aspect": 0.5625,
+   "source_size": [
+    320,
+    180
+   ],
+   "loop": false,
+   "bytes": 16298,
+   "blobs": 442,
+   "bits": {
+    "16": 442
+   },
+   "levels": [
+    {
+     "level": 50,
+     "file": "scene_002_low50.jyvw.txt",
+     "bytes": 7243,
+     "blobs": 442,
+     "bits": {
+      "4": 314,
+      "8": 128
+     },
+     "db": 46.49,
+     "ssim": 0.9978,
+     "colour": "mixed"
+    },
+    {
+     "level": 20,
+     "file": "scene_002_low20.jyvw.txt",
+     "bytes": 3768,
+     "blobs": 195,
+     "bits": {
+      "4": 190,
+      "8": 5
+     },
+     "db": 28.99,
+     "ssim": 0.9018,
+     "colour": "mixed"
+    }
+   ]
+  },
+  {
+   "file": "scene_003.jyvw.txt",
+   "length": 1.0,
+   "fps": 24.0,
+   "aspect": 0.5625,
+   "source_size": [
+    320,
+    180
+   ],
+   "loop": false,
+   "bytes": 19200,
+   "blobs": 447,
+   "bits": {
+    "16": 447
+   },
+   "levels": [
+    {
+     "level": 50,
+     "file": "scene_003_low50.jyvw.txt",
+     "bytes": 8497,
+     "blobs": 447,
+     "bits": {
+      "4": 280,
+      "8": 167
+     },
+     "db": 45.67,
+     "ssim": 0.9956,
+     "colour": "mixed"
+    },
+    {
+     "level": 20,
+     "file": "scene_003_low20.jyvw.txt",
+     "bytes": 3296,
+     "blobs": 159,
+     "bits": {
+      "4": 109,
+      "8": 50
+     },
+     "db": 30.05,
+     "ssim": 0.8867,
+     "colour": "mixed"
+    }
+   ]
+  }
+ ]
+}
