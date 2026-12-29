@@ -60,9 +60,10 @@ var zoom := 1.0                                  ## 1 = whole frame
 var view_centre := Vector2(-1, -1)               ## centre of the view, normalised units (x 0..1, y 0..aspect)
 var _panning := false
 
-var file: JyvwFile
+var file: JyvwFile                               ## what is on screen: the file, or a folder's scene playing now
+var film: JyvwFilm                               ## the folder being played scene by scene, else null
 var renderer: JyvwRenderer
-var time := 0.0
+var time := 0.0                                  ## playback time (in a folder: from the start of the film)
 
 var _view: TextureRect
 var _hud: Label
@@ -99,6 +100,11 @@ var _fltAutoClock := 0.0                         ## seconds Auto has been on
 var _fltAutoTime := 0.0                          ## how long playback has been slow (below 0) or easy (above)
 var _fltAutoWait := 0.0                          ## seconds before Auto looks again
 var _vc2AutoSize := Vector2i.ZERO                ## render size _dicTooSlow was found at
+var _opening: JyvwFilm                           ## a folder just opened, until its first scene is loaded
+var _old_films: Array[JyvwFilm] = []             ## closed ones whose threads are still finishing
+var scene_shown := 0                             ## the scene of the film on screen
+var _waiting := false                            ## the clock stands still until a scene has loaded
+var _slice := 0.0                                ## the moment of `file` on screen
 var _message := ""
 var _message_time := 0.0
 
@@ -193,12 +199,13 @@ func _ready() -> void:
 	open(start)
 
 
-## Open a .jyvw file, a folder of them or a .jyvwlist (played in order as one clip).
+## Open a .jyvw file, or a folder of them or .jyvwlist (played in order, see JyvwFilm).
 func open(path: String) -> void:
-	if _thread != null:
+	if _thread != null or _opening != null:
 		return          # one at a time
 	var versions := {}
 	var clips: Array = []          # the versions of every file
+	var entries: Array = []        # the files, when they play scene by scene
 	if DirAccess.dir_exists_absolute(path) or path.get_extension().to_lower() == "jyvwlist":
 		var fe := JyvwFile.folder_entries(path)
 		if path.get_extension().to_lower() == "jyvwlist" and fe.get("entries", []).size() == 1:
@@ -207,6 +214,8 @@ func open(path: String) -> void:
 			clips = [versions]
 		else:
 			clips = fe.get("entries", []).map(func(e): return e.get("versions", {100: {"": ""}}))
+			if not fe.has("error") and not fe.stream and not clips.is_empty():
+				entries = fe.entries
 	else:
 		# opening one version by name plays that one, and finds the others beside it
 		var low := JyvwFile.low_level(path)
@@ -240,7 +249,138 @@ func open(path: String) -> void:
 	_dicVersions = versions
 	_dicLoaded = {}
 	_dicTooSlow = {}
-	_load(path, false)
+	if entries.is_empty():
+		_load(path, false)
+	else:
+		_open_film(path, entries)
+
+
+## Open a folder's files as a film; _process shows it once the first scene has loaded.
+func _open_film(path: String, entries: Array) -> void:
+	_loading = "opening %s ..." % path
+	_thread = Thread.new()
+	_thread.start(func(): _film_opened.call_deferred(JyvwFilm.open(path, entries)))
+
+
+func _film_opened(f: JyvwFilm) -> void:
+	_thread.wait_to_finish()
+	_thread = null
+	if f.error.is_empty():
+		_opening = f
+		f.set_version(level, level_colour)
+		_loading = "loading the first scene ..."
+	else:
+		_open_failed(f.path, f.error)
+
+
+func _open_failed(path: String, why: String) -> void:
+	_loading = ""
+	if file == null:
+		_hud.text = "Failed to open %s\n%s" % [path, why]
+	_flash_message("Failed to open %s: %s" % [path.get_file(), why])
+
+
+## Wait for the first scene of a folder that was just opened, then change over to it.
+func _start_film() -> void:
+	if _opening.level != level or _opening.colour != level_colour:      # changed meanwhile
+		_opening.set_version(level, level_colour)
+	var k := 0 if not _opening.is_broken(0) else _opening.next_scene(0, 1, false)
+	if k < 0:
+		_open_failed(_opening.path, _opening.take_message())
+		_opening = null
+		return
+	_opening.update(k, speed, loop)
+	var f := _opening.file_for(k)
+	if f == null:
+		return
+	_loading = ""
+	_close_film()
+	film = _opening
+	_opening = null
+	_install(f, film.path)
+	scene_shown = k
+	time = film.scenes[k].start
+
+
+func _close_film() -> void:
+	if film != null:
+		film.close()
+		_old_films.append(film)
+	film = null
+	scene_shown = 0
+	_waiting = false
+
+
+## Show what belongs to the present moment of the film, if it has loaded: another scene,
+## or another version of this one. If not, the last picture stays and the clock waits.
+func _update_film() -> void:
+	var k := film.scene_at(film.clamp_time(time))
+	if film.is_broken(k):           # can't be read: go past it
+		var on := film.next_scene(k, -1 if speed < 0.0 else 1, loop)
+		if on < 0:
+			on = film.next_scene(k, 1 if speed < 0.0 else -1, false)
+			playing = false
+		if on < 0:
+			playing = false
+			return
+		k = on
+		time = film.scenes[k].start + (film.scenes[k].length - 2.0 * film.scenes[k].half if speed < 0.0 else 0.0)
+	film.update(k, speed, loop)
+	var f := film.file_for(k)
+	_waiting = f == null
+	if f != null:
+		scene_shown = k
+		if f != file:
+			_show_scene(f)
+		_slice = film.local_time(k, film.clamp_time(time))
+		if file.loop:
+			_slice = maxf(_slice, 0.0)      # don't wrap to its end
+		_strShown = _version_of(f)[1]
+		_intShown = _version_of(f)[0]
+	# the file on screen, then the next ones, so a cut only has to swap buffers
+	var ready: Array = [file]
+	var next := k
+	for i in 3:
+		var nf := film.file_for(next) if next >= 0 else null
+		if nf != null and not ready.has(nf):
+			ready.append(nf)
+		if next >= 0:
+			next = film.next_scene(next, -1 if speed < 0.0 else 1, loop)
+	RenderingServer.call_on_render_thread(renderer.keep_files.bind(ready))
+
+
+func _show_scene(f: JyvwFile) -> void:
+	var bolSameShape := is_equal_approx(f.aspect, file.aspect)
+	file = f
+	_bits_text = f.bits_text()
+	_debug.set_file(f, film)
+	RenderingServer.call_on_render_thread(renderer.show_file.bind(f))
+	if not bolSameShape:
+		_clamp_view()
+	_pick_result = -2
+	_pick_request = Vector2i(-1, -1)
+	_redraw()
+
+
+## [level, colour setting] of a file, from its name.
+func _version_of(f: JyvwFile) -> Array:
+	var intLow := JyvwFile.low_level(f.path)
+	var strColour := JyvwFile.low_colour(f.path)
+	return [intLow if intLow > 0 else 100, strColour if not strColour.is_empty() else "mixed"]
+
+
+## The files played one after another, [{label, start, length}]; empty for a single file.
+func segments() -> Array:
+	return film.scenes if film != null else file.segments
+
+
+func segment_now() -> int:
+	return film.scene_at(film.clamp_time(time)) if film != null else file.segment_at(time)
+
+
+## Length of what is playing: the film's, or the file's.
+func duration() -> float:
+	return film.duration if film != null else file.duration
 
 
 ## Load version `level` of what is open in the background, then show it. keep: stay at the
@@ -274,6 +414,8 @@ func _loaded(f: JyvwFile, path: String, intLevel: int, strColour: String, keep: 
 	if keep and (not file.deleted.is_empty() or file.edit_count() > 0):
 		_stay()                     # edited while the other version was loading
 		return
+	if not keep:
+		_close_film()
 	_keep_loaded(_version_key(intLevel, strColour), f)
 	_intShown = intLevel
 	_strShown = strColour
@@ -309,7 +451,7 @@ func set_level(intLevel: int, colour := level_colour) -> void:
 	if file == null or (intLevel == level and colour == level_colour):
 		return
 	if not file.deleted.is_empty() or file.edit_count() > 0:
-		_flash_message("This version has edits: save a copy (Ctrl+S) or undo them before switching")
+		_flash_message("This version has edits: undo them before switching (Ctrl+S in the debug view saves a copy)")
 		return
 	level = intLevel
 	level_colour = colour
@@ -318,7 +460,9 @@ func set_level(intLevel: int, colour := level_colour) -> void:
 
 
 func _show_level() -> void:
-	if not file.deleted.is_empty() or file.edit_count() > 0:
+	if film != null:
+		film.set_version(level, level_colour)     # its scenes change over as they load
+	elif not file.deleted.is_empty() or file.edit_count() > 0:
 		_stay()                     # edited while another version was loading
 	elif _dicLoaded.has(_version_key(level, level_colour)):
 		_intShown = level
@@ -377,7 +521,8 @@ func _auto_level(delta: float) -> void:
 		_vc2AutoSize = _render_size
 		_dicTooSlow = {}
 		_fltAutoWait = 1.0
-	if _thread != null or not playing or file.is_still() or get_window().mode == Window.MODE_MINIMIZED:
+	var bolBusy := _thread != null if film == null else _waiting or not film.is_ready(scene_shown)
+	if bolBusy or not playing or duration() <= 0.0 or get_window().mode == Window.MODE_MINIMIZED:
 		_fltAutoWait = 1.0
 	if _fltAutoWait > 0.0:
 		_fltAutoWait -= delta
@@ -419,7 +564,7 @@ func _install(f: JyvwFile, path: String, keep := false) -> void:
 		zoom = 1.0
 		view_centre = Vector2(0.5, f.aspect * 0.5)
 	_bits_text = f.bits_text()
-	_debug.set_file(file)
+	_debug.set_file(file, film)
 	renderer = JyvwRenderer.new(RenderingServer.get_rendering_device())
 	renderer.tile_cap = tile_cap
 	renderer.background = background
@@ -444,22 +589,33 @@ func _close_renderer() -> void:
 func _exit_tree() -> void:
 	if _thread != null:
 		_thread.wait_to_finish()
+	for f in [film, _opening] + _old_films:
+		if f != null:
+			f.close(true)
 	_close_renderer()
 
 
 func _process(delta: float) -> void:
+	if not _old_films.is_empty():
+		_old_films = _old_films.filter(func(f): return f.is_loading())
+	if _opening != null:
+		_start_film()
 	if file == null or renderer == null:
 		if not _loading.is_empty():
 			_hud.text = _loading
 		return
-	if playing and not file.is_still():
+	if playing and duration() > 0.0 and not _waiting:
 		time += delta * speed
 		if loop:
-			time = fposmod(time, file.duration)
+			time = fposmod(time, duration())
 		else:
-			time = clampf(time, 0.0, file.duration)
-			if time == 0.0 or time == file.duration:
+			time = clampf(time, 0.0, duration())
+			if time == 0.0 or time == duration():
 				playing = false
+	if film != null:
+		_update_film()
+	else:
+		_slice = file.slice_time(time)
 
 	if _pick_result != -2:
 		var id := _pick_result if _pick_result != JyvwRenderer.NO_BLOB else -1
@@ -482,7 +638,7 @@ func _process(delta: float) -> void:
 		# work at the scale of the picture's own detail: one source pixel on screen
 		_sharpen_mat.set_shader_parameter("radius", maxf(1.0, _render_size.x / float(maxi(file.src_width, 1))))
 	var dbg: Dictionary = _debug.params() if _debug.visible else _OFF
-	var ts := file.slice_time(time)
+	var ts := _slice
 	var adj := {"on": adjustments_enabled, "brightness": brightness, "contrast": contrast,
 		"saturation": saturation, "greyscale": greyscale, "posterize": posterize_levels,
 		"dither": posterize_dither}
@@ -513,7 +669,7 @@ func _process(delta: float) -> void:
 			_picture.sync()
 	_update_hud()
 	if _debug.visible:
-		_debug.update_frame(file.slice_time(time), _render_size, _timings)
+		_debug.update_frame(_slice, _render_size, _timings)
 
 
 ## Draw the next few frames even if nothing seems to have changed (a few, so buffers
@@ -659,6 +815,7 @@ func upload_blobs(ids: Array) -> void:
 		var intBlock: int = id / JyvwFile.BLOCK
 		if not dicSpan.has(intBlock):
 			dicSpan[intBlock] = file.block_span(intBlock)
+			file.block_spans[intBlock] = dicSpan[intBlock]
 	_redraw()
 	var r := renderer
 	RenderingServer.call_on_render_thread(func():
@@ -731,8 +888,8 @@ func _update_hud() -> void:
 	var frame_dt := 1.0 / file.fps if file.fps > 0 else 0.0
 	var lines := PackedStringArray()
 	lines.append("%s%s   t %.3f / %.3f s   source frame %.2f   speed %sx  %s" % [
-		jyvw_path.get_file() + ("/" if not file.segments.is_empty() else ""),
-		" (looping clip)" if file.loop else "", time, file.duration,
+		jyvw_path.get_file() + ("/" if not segments().is_empty() else ""),
+		" (looping clip)" if file.loop and film == null else "", time, duration(),
 		time / frame_dt if frame_dt > 0 else 0.0, str(snappedf(speed, 0.0001)),
 		("playing" if playing else "paused") + ("   loop" if loop else "   stops at end")])
 	lines.append("render %dx%d (%s)   source %dx%d   display %d fps" % [
@@ -741,16 +898,18 @@ func _update_hud() -> void:
 		file.src_width, file.src_height, Engine.get_frames_per_second()]
 		+ ("   sharpen %.2f" % sharpen if sharpen > 0.0 else "")
 		+ ("   zoom %.1fx (Z resets)" % zoom if zoom > 1.0 else ""))
-	lines.append("blobs %d live / %d total   busiest tile %d / %d%s" % [
-		_stats.live, file.count, _stats.max_tile, tile_cap,
+	lines.append("blobs %d live / %d %s   busiest tile %d / %d%s" % [
+		_stats.live, file.count, "in this scene" if film != null else "total", _stats.max_tile, tile_cap,
 		"   OVERFLOW %d (raise tile_cap)" % _stats.overflow if _stats.overflow > 0 else ""])
 	if file.version == 4 or not _bits_text.begins_with("16-bit"):
 		lines.append("colours: " + _bits_text)
-	if not file.segments.is_empty():
-		var k := file.segment_at(time)
-		var sg: Dictionary = file.segments[k]
+	if not segments().is_empty():
+		var k := segment_now()
+		var sg: Dictionary = segments()[k]
 		lines.append("file %d / %d: %s   (starts %.2f s, %.2f s long)   PageUp/PageDown previous/next" % [
-			k + 1, file.segments.size(), sg.label, sg.start, sg.length])
+			k + 1, segments().size(), sg.label, sg.start, sg.length])
+		if _waiting:
+			lines.append("loading %s ..." % sg.label)
 	if _levels.size() > 1:
 		lines.append("version: %s%s   (there are: %s)   , smaller  . bigger  A auto" % [version_name(_intShown, _strShown),
 			", auto" if auto_level else "", ", ".join(_levels.map(level_name))])
@@ -766,6 +925,14 @@ func _update_hud() -> void:
 	if not file.deleted.is_empty() or file.edit_count() > 0:
 		lines.append("%d blobs deleted, %d edited (Ctrl+S to save a copy, Ctrl+Z to undo)" % [
 			file.deleted.size(), file.edit_count()])
+	if film != null:
+		var edited := film.edited_scenes().filter(func(k): return k != scene_shown)
+		if not edited.is_empty():
+			lines.append("also edited: %s" % ", ".join(edited.map(func(k): return film.scenes[k].label)))
+		if _message_time <= 0.0:
+			var problem := film.take_message()
+			if not problem.is_empty():
+				_flash_message(problem)
 	if _message_time > 0.0:
 		lines.append(_message)
 	lines.append("Space play  <-/-> step (Shift fine)  Up/Down speed  R reverse  L loop  1-6/0 res  F filter  [ ] sharpen  C picture  H hud  wheel scrub  Ctrl+wheel or +/- zoom, middle/right-drag pan, Z reset  D debug  P panel")
@@ -789,11 +956,11 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_SPACE:
 				playing = not playing
 				# stopped at the end with loop off: Space plays it again from the start
-				if playing and not loop and not file.is_still():
-					if speed > 0.0 and time >= file.duration:
+				if playing and not loop and duration() > 0.0:
+					if speed > 0.0 and time >= duration():
 						_seek(0.0)
 					elif speed < 0.0 and time <= 0.0:
-						_seek(file.duration)
+						_seek(duration())
 			KEY_RIGHT:
 				_seek(time + frame_dt * (0.1 if fine else 1.0))
 			KEY_LEFT:
@@ -808,14 +975,14 @@ func _unhandled_input(event: InputEvent) -> void:
 				_seek(0.0)
 			KEY_L:
 				loop = not loop
-				var strWhat := "the folder" if not file.segments.is_empty() else "the clip"
+				var strWhat := "the folder" if not segments().is_empty() else "the clip"
 				_flash_message("Loop on: after the end of %s, back to the start" % strWhat if loop
 					else "Loop off: stops at the end of %s" % strWhat)
 			KEY_PAGEUP, KEY_PAGEDOWN:
-				if not file.segments.is_empty():
-					var k := file.segment_at(time) + (1 if event.keycode == KEY_PAGEDOWN else -1)
-					if k >= 0 and k < file.segments.size():
-						_seek(file.segments[k].start + 1e-4)
+				if not segments().is_empty():
+					var k := segment_now() + (1 if event.keycode == KEY_PAGEDOWN else -1)
+					if k >= 0 and k < segments().size():
+						_seek(segments()[k].start + 1e-4)
 			KEY_COMMA:
 				step_level(1)
 			KEY_PERIOD:
@@ -893,7 +1060,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				var a := screen_to_frame(from)
 				var b := screen_to_frame(event.position)
 				var r := Rect2(a.min(b), (a - b).abs())
-				_debug.add_to_selection(file.blobs_in_rect(file.slice_time(time), r))
+				_debug.add_to_selection(file.blobs_in_rect(_slice, r))
 	elif event is InputEventMouseMotion and _box_from.x >= 0:
 		_box_to = event.position
 		_debug.set_box(Rect2(_box_from.min(_box_to), (_box_from - _box_to).abs()))
@@ -923,9 +1090,9 @@ func _pick_at(p: Vector2, toggle: bool) -> void:
 
 
 func _seek(t: float) -> void:
-	if file.is_still():
+	if duration() <= 0.0:
 		return
-	time = fposmod(t, file.duration) if loop else clampf(t, 0.0, file.duration)
+	time = fposmod(t, duration()) if loop else clampf(t, 0.0, duration())
 
 
 func _apply_filter() -> void:

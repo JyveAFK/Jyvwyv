@@ -69,6 +69,7 @@ var grey := false                        ## greyscale file: one colour channel (
 var matte := {}                          ## black bars cropped off: full_w, full_h, x, y (empty = none)
 ## Folder playback: the files joined end to end, [{label, path, start, length}]
 var segments: Array = []
+var block_spans := PackedVector2Array()  ## when each block of blobs shows, see block_span
 
 const GREY_DROP := [17, 18, 20, 21]      ## fields greyscale files leave out (green/blue colour and rate)
 
@@ -101,6 +102,7 @@ static func load_file(file_path: String) -> JyvwFile:
 		return f
 	f._init_fields()
 	f._add_bits()
+	f._find_block_spans()
 	if f.version == 4:
 		print("[jyvw]   colours: %s" % f.bits_text())
 	print("[jyvw]   v%d%s%s%s%s%s, source %dx%d, %.2fs @ %.2f fps, %d blobs, %d groups, %.1f KiB file, ready in %d ms" %
@@ -111,6 +113,20 @@ static func load_file(file_path: String) -> JyvwFile:
 		f.src_width, f.src_height, f.duration, f.fps, f.count, f.group_count,
 		f.file_bytes / 1024.0, Time.get_ticks_msec() - t0])
 	return f
+
+
+## Just the start of a file: {duration, fps, count}, or {error}.
+static func read_header(file_path: String) -> Dictionary:
+	var fa := FileAccess.open(file_path, FileAccess.READ)
+	if fa == null:
+		return {"error": "cannot open it (%s)" % error_string(FileAccess.get_open_error())}
+	fa.big_endian = false
+	var magic := fa.get_buffer(4).get_string_from_ascii()
+	if not magic in ["JYVW", "STSP"] or fa.get_length() < 36:
+		return {"error": "not a .jyvw file"}
+	fa.seek(24 if magic == "JYVW" else 20)      # after version, flags (not in .stsp), size and aspect
+	var out := {"fps": fa.get_float(), "duration": fa.get_float(), "count": fa.get_32()}
+	return out if out.count > 0 else {"error": "no blobs in it"}
 
 
 func _init_fields() -> void:
@@ -482,7 +498,14 @@ func block_count() -> int:
 	return ceili(count / float(BLOCK))
 
 
-## When block intBlock can show: (earliest start, latest end) of its blobs.
+func _find_block_spans() -> void:
+	block_spans.resize(block_count())
+	for intBlock in block_spans.size():
+		block_spans[intBlock] = block_span(intBlock)
+
+
+## When block intBlock can show: (earliest start, latest end) of its blobs. block_spans
+## holds these for every block; work one out again after an edit.
 func block_span(intBlock: int) -> Vector2:
 	if loop:
 		return Vector2(-INF, INF)      # looping clips wrap in time: every blob is always checked
@@ -1412,6 +1435,7 @@ static func load_folder(dir: String, progress := Callable(), level := 100, colou
 	R._init_fields()
 	R.blob_bits = c_bits
 	R._add_bits()
+	R._find_block_spans()
 	print("[jyvw] folder ready: %d files, %.2fs, %d blobs (%d clipped at the joins), %d groups%s in %d ms" %
 		[R.segments.size(), R.duration, N, clipped, g_off,
 		(", light track %d keys" % R.light_times.size()) if R.light_gw > 0 else "",

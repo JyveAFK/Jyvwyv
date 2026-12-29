@@ -12,6 +12,7 @@ extends RefCounted
 const TILE := 16
 const SLICE_GROUP := 64
 const SPAN_MARGIN := 0.01      ## seconds added around a block's span: the GPU's times are rounded
+const UPLOAD_CHUNK := 4 << 20  ## bytes per frame when uploading a file ahead of time
 const MAX_GROUPS := 32768      ## workgroups per dispatch; many GPUs allow at most 65535
 
 var rd: RenderingDevice
@@ -61,6 +62,7 @@ var _counts := RID()
 var _lists := RID()
 var _set_slice := RID()
 var _set_raster := RID()
+var _sets := {}                ## the uniform sets that were made, until freed (see _free)
 var _pick := RID()
 var _groups := RID()
 var _light := RID()           ## this frame's light grid (flashes)
@@ -71,6 +73,8 @@ var _lut_kind := 0            ## 0 none, 1 1D gradient, 2 3D LUT
 var _lut1d := RID()
 var _lut3d := RID()
 var _sampler := RID()
+var _files := {}               ## JyvwFile -> its buffers: {blobs, groups, uploaded (bytes)}
+var _shown: JyvwFile           ## the file render() draws
 var _retired: Array = []       ## [rid, frames_left] freed a few frames later (Texture2DRD may still use them)
 
 
@@ -85,7 +89,8 @@ func _init(device: RenderingDevice, local := false) -> void:
 	is_local = local
 
 
-## Compile shaders and upload blob data. Returns an error string ("" on success).
+## Compile shaders and upload a file's blobs (show_file() then changes to other files).
+## Returns an error string ("" on success).
 func setup(file: JyvwFile) -> String:
 	var t0 := Time.get_ticks_msec()
 	print("[jyvw] compiling compute shaders")
@@ -96,24 +101,6 @@ func setup(file: JyvwFile) -> String:
 	_pipe_slice = rd.compute_pipeline_create(_shader_slice)
 	_pipe_raster = rd.compute_pipeline_create(_shader_raster)
 
-	count = file.count
-	compact = file.compact
-	period = file.period()
-	group_count = file.group_count
-	print("[jyvw] uploading %d blobs (%.1f KiB) and %d group tracks to the GPU" %
-		[count, file.gpu_bytes.size() / 1024.0, group_count])
-	_blobs = rd.storage_buffer_create(file.gpu_bytes.size(), file.gpu_bytes)
-	var gbytes := file.groups.to_byte_array()
-	if gbytes.size() < 16:
-		gbytes.resize(16)        # storage buffers can't be empty
-	_groups = rd.storage_buffer_create(gbytes.size(), gbytes)
-	_vc2BlockSpanArray.resize(file.block_count())
-	for intBlock in _vc2BlockSpanArray.size():
-		_vc2BlockSpanArray[intBlock] = file.block_span(intBlock)
-	_fit_sliced()
-	_light_gw = maxi(file.light_gw, 1)
-	_light_gh = maxi(file.light_gh, 1)
-	_light = rd.storage_buffer_create(maxi(_light_gw * _light_gh * 24, 16))
 	_stats = rd.storage_buffer_create(16)
 	var ss := RDSamplerState.new()
 	ss.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
@@ -124,10 +111,68 @@ func setup(file: JyvwFile) -> String:
 	_sampler = rd.sampler_create(ss)
 	_lut1d = _make_lut_texture(false, 1, 1, PackedByteArray([255, 255, 255, 255]))
 	_lut3d = _make_lut_texture(true, 1, 1, PackedByteArray([255, 255, 255, 255]))
+	print("[jyvw] uploading %d blobs (%.1f KiB) and %d group tracks to the GPU" %
+		[file.count, file.gpu_bytes.size() / 1024.0, file.group_count])
+	show_file(file)
 	print("[jyvw] at most %d of %d blocks of blobs show at once (%.1f MB of working memory)" %
 		[_max_blocks_at_once(), _vc2BlockSpanArray.size(), _intSlicedCap * 64 / 1048576.0])
 	print("[jyvw] renderer ready in %d ms" % (Time.get_ticks_msec() - t0))
 	return ""
+
+
+## Draw this file from now on. Quick when keep_files() had it uploaded already.
+func show_file(file: JyvwFile) -> void:
+	if file == _shown:
+		return
+	_upload(file, file.gpu_bytes.size())
+	_shown = file
+	_blobs = _files[file].blobs
+	_groups = _files[file].groups
+	count = file.count
+	compact = file.compact
+	period = file.period()
+	group_count = file.group_count
+	_vc2BlockSpanArray = file.block_spans.duplicate()
+	_fit_sliced()
+	_light_on = false
+	if not _light.is_valid() or _light_gw != maxi(file.light_gw, 1) or _light_gh != maxi(file.light_gh, 1):
+		_retire(_light)
+		_light_gw = maxi(file.light_gw, 1)
+		_light_gh = maxi(file.light_gh, 1)
+		_light = rd.storage_buffer_create(maxi(_light_gw * _light_gh * 24, 16))
+	if out_tex.is_valid():
+		_make_slice_set()
+		_make_raster_set()
+
+
+## Have these files on the GPU, ready to show, and let go of the others (not the one being
+## drawn). Uploads a part per call, so call it every frame.
+func keep_files(files: Array) -> void:
+	for file in _files.keys():
+		if file != _shown and not files.has(file):
+			_retire(_files[file].blobs)
+			_retire(_files[file].groups)
+			_files.erase(file)
+	for file in files:
+		if not _files.has(file) or _files[file].uploaded < file.gpu_bytes.size():
+			_upload(file, UPLOAD_CHUNK)
+			return
+
+
+## Upload up to `most` more bytes of a file's blobs.
+func _upload(file: JyvwFile, most: int) -> void:
+	var size := file.gpu_bytes.size()
+	if not _files.has(file):
+		var gbytes := file.groups.to_byte_array()
+		if gbytes.size() < 16:
+			gbytes.resize(16)        # storage buffers can't be empty
+		_files[file] = {"blobs": rd.storage_buffer_create(size, file.gpu_bytes if most >= size else PackedByteArray()),
+			"groups": rd.storage_buffer_create(gbytes.size(), gbytes), "uploaded": size if most >= size else 0}
+	var e: Dictionary = _files[file]
+	var n := mini(most, size - e.uploaded)
+	if n > 0:
+		rd.buffer_update(e.blobs, e.uploaded, n, file.gpu_bytes.slice(e.uploaded, e.uploaded + n))
+		e.uploaded += n
 
 
 ## The most blocks that show at the same moment.
@@ -238,14 +283,17 @@ func resize(w: int, h: int) -> void:
 
 
 func _make_slice_set() -> void:
+	_retire(_set_slice)
 	_set_slice = rd.uniform_set_create([
 		_buf_uniform(0, _blobs), _buf_uniform(1, _sliced), _buf_uniform(2, _counts),
 		_buf_uniform(3, _lists), _buf_uniform(4, _stats), _buf_uniform(5, _groups)], _shader_slice, 0)
+	_sets[_set_slice] = true
 
 
 func _make_raster_set() -> void:
 	if not out_tex.is_valid():
 		return
+	_retire(_set_raster)
 	var img := RDUniform.new()
 	img.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
 	img.binding = 3
@@ -264,6 +312,7 @@ func _make_raster_set() -> void:
 		_buf_uniform(0, _sliced), _buf_uniform(1, _counts), _buf_uniform(2, _lists), img,
 		_buf_uniform(4, _pick), _buf_uniform(5, _light), l1, l3],
 		_shader_raster, 0)
+	_sets[_set_raster] = true
 
 
 func _make_lut_texture(three_d: bool, w: int, h: int, rgba: PackedByteArray, depth := 1) -> RID:
@@ -437,24 +486,39 @@ func read_image() -> Image:
 func _retire(rid: RID) -> void:
 	if rid.is_valid():
 		if is_local:
-			rd.free_rid(rid)
+			_free(rid)
 		else:
 			_retired.append([rid, 4])
+
+
+## Uniform sets are already gone if one of their buffers was freed first.
+func _free(rid: RID) -> void:
+	if not _sets.has(rid):
+		rd.free_rid(rid)
+		return
+	_sets.erase(rid)
+	if rd.uniform_set_is_valid(rid):
+		rd.free_rid(rid)
 
 
 func _tick_retired() -> void:
 	for i in range(_retired.size() - 1, -1, -1):
 		_retired[i][1] -= 1
 		if _retired[i][1] <= 0:
-			rd.free_rid(_retired[i][0])
+			_free(_retired[i][0])
 			_retired.remove_at(i)
 
 
 func free_all() -> void:
 	for e in _retired:
-		rd.free_rid(e[0])
+		_free(e[0])
 	_retired.clear()
-	for rid in [out_tex, _counts, _lists, _pick, _blobs, _groups, _sliced, _stats, _light,
+	for file in _files:
+		rd.free_rid(_files[file].blobs)
+		rd.free_rid(_files[file].groups)
+	_files.clear()
+	_shown = null
+	for rid in [out_tex, _counts, _lists, _pick, _sliced, _stats, _light,
 			_lut1d, _lut3d, _sampler,
 			_pipe_slice, _pipe_raster, _shader_slice, _shader_raster]:
 		if rid.is_valid():
