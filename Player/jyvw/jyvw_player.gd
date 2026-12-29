@@ -10,6 +10,7 @@ extends Control
 ##       any folder of .jyvw files); PageUp / PageDown jump between its files.
 ## Low-detail versions (scene_007_low25.jyvw, made by Encode/lowdetail.py): , and . step to a
 ## smaller / bigger one, A picks by itself: smaller when playback can't keep up.
+## / goes to the next colour setting (16, 8, 4-bit or mixed) of the same size.
 ## [ / ] sharpen less / more. C picture panel (brightness, contrast, saturation, colour
 ## correction, greyscale, posterise).
 ## Zoom: Ctrl+wheel (at the cursor) or + / -, middle- or right-drag pans, Z resets. The zoomed
@@ -36,6 +37,7 @@ extends Control
 @export var debug_enabled := false              ## show the debug panel on start (toggle with D)
 @export_dir var jyvw_folder := ""                ## play a folder instead of jyvw_path (when set)
 @export_range(1, 100) var level := 100           ## version to play: 100 = the original, 25 = its _low25 version
+@export_enum("mixed", "4", "8", "16", "32") var level_colour := "mixed"   ## colour setting of the low-detail version to play
 @export var auto_level := false                  ## pick the version by how well playback keeps up
 
 @export_group("Picture")
@@ -87,8 +89,10 @@ var _intFramesToDraw := 0                        ## frames still to draw after t
 var _bolStatsOld := true                         ## drawn since the HUD's numbers were read
 var _bits_text := ""                             ## how many blobs have 4, 8, 16, 32-bit colours
 var _levels: Array = [100]                       ## versions there are, biggest first
-var _dicVersions := {}                           ## a single file's versions, level -> path (empty for a folder)
-var _dicLoaded := {}                             ## versions kept in memory, level -> JyvwFile
+var _dicVersions := {}                           ## a single file's versions, level -> {colour setting: path} (empty for a folder)
+var _dicLoaded := {}                             ## versions kept in memory, [level, colour setting] -> JyvwFile
+var _colours: Array = []                         ## colour settings there are for the low-detail versions
+var _strShown := "mixed"                         ## the colour setting on screen
 var _intShown := 100                             ## the version on screen
 var _dicTooSlow := {}                            ## versions Auto found too slow, level -> {until, wait}
 var _fltAutoClock := 0.0                         ## seconds Auto has been on
@@ -194,32 +198,43 @@ func open(path: String) -> void:
 	if _thread != null:
 		return          # one at a time
 	var versions := {}
-	var levels: Array = []
+	var clips: Array = []          # the versions of every file
 	if DirAccess.dir_exists_absolute(path) or path.get_extension().to_lower() == "jyvwlist":
 		var fe := JyvwFile.folder_entries(path)
 		if path.get_extension().to_lower() == "jyvwlist" and fe.get("entries", []).size() == 1:
 			versions = fe.entries[0].versions        # one clip: open it as a file, so it can loop
 			path = fe.entries[0].path
-			levels = versions.keys()
+			clips = [versions]
 		else:
-			for e in fe.get("entries", []):
-				for v in e.get("versions", {100: ""}):
-					if not levels.has(v):
-						levels.append(v)
+			clips = fe.get("entries", []).map(func(e): return e.get("versions", {100: {"": ""}}))
 	else:
 		# opening one version by name plays that one, and finds the others beside it
 		var low := JyvwFile.low_level(path)
 		var dir := path.get_base_dir()
 		if not auto_level or low > 0:
 			level = low if low > 0 else 100
+		if not JyvwFile.low_colour(path).is_empty():
+			level_colour = JyvwFile.low_colour(path)
 		auto_level = auto_level and low == 0
 		path = dir.path_join(JyvwFile.original_name(path.get_file()))
 		versions = JyvwFile.versions_in(dir).get(path.get_file(), {}) if not dir.is_empty() else {}
 		if versions.is_empty():
-			versions = {100: path}
-		levels = versions.keys()
+			versions = {100: {"": path}}
+		clips = [versions]
+	var levels: Array = []
+	var found := {}
+	for clip in clips:
+		for v in clip:
+			if not levels.has(v):
+				levels.append(v)
+			if v < 100:
+				for c in clip[v]:
+					found[c if c != "" else "mixed"] = true
 	levels.sort()
 	levels.reverse()
+	_colours = JyvwFile.COLOURS.filter(func(c): return found.has(c))
+	if not _colours.is_empty() and not _colours.has(level_colour):
+		level_colour = _colours.back()
 	_levels = levels if not levels.is_empty() else [100]
 	level = _levels[_level_index()]
 	_dicVersions = versions
@@ -232,19 +247,20 @@ func open(path: String) -> void:
 ## same moment and zoom.
 func _load(path: String, keep: bool) -> void:
 	var intLevel := level
+	var strColour := level_colour
 	var versions := _dicVersions
 	_loading = "loading %s ..." % path
 	_thread = Thread.new()
 	_thread.start(func():
 		var f: JyvwFile
 		if versions.is_empty():
-			f = JyvwFile.load_folder(path, func(m): _loading = m, intLevel)
+			f = JyvwFile.load_folder(path, func(m): _loading = m, intLevel, strColour)
 		else:
-			f = JyvwFile.load_file(versions[JyvwFile.pick_level(versions, intLevel)])
-		_loaded.call_deferred(f, path, intLevel, keep))
+			f = JyvwFile.load_file(JyvwFile.pick_version(versions, intLevel, strColour))
+		_loaded.call_deferred(f, path, intLevel, strColour, keep))
 
 
-func _loaded(f: JyvwFile, path: String, intLevel: int, keep: bool) -> void:
+func _loaded(f: JyvwFile, path: String, intLevel: int, strColour: String, keep: bool) -> void:
 	_thread.wait_to_finish()
 	_thread = null
 	_loading = ""
@@ -252,46 +268,62 @@ func _loaded(f: JyvwFile, path: String, intLevel: int, keep: bool) -> void:
 		if file == null or not keep:
 			_hud.text = "Failed to open %s\n%s" % [path, f.error]
 		_flash_message("Failed to open %s: %s" % [path.get_file(), f.error])
-		level = _intShown if keep else level
+		if keep:
+			_stay()
 		return
 	if keep and (not file.deleted.is_empty() or file.edit_count() > 0):
-		level = _intShown           # edited while the other version was loading: stay here
+		_stay()                     # edited while the other version was loading
 		return
-	_keep_loaded(intLevel, f)
+	_keep_loaded(_version_key(intLevel, strColour), f)
 	_intShown = intLevel
+	_strShown = strColour
 	_install(f, path, keep)
-	if level != intLevel:           # another version was asked for meanwhile
+	if _version_key(level, level_colour) != _version_key(intLevel, strColour):           # another version was asked for meanwhile
 		_show_level()
 
 
 ## Keep versions in memory for quick switching, up to about 1 GB.
-func _keep_loaded(intLevel: int, f: JyvwFile) -> void:
-	_dicLoaded[intLevel] = f
+func _keep_loaded(key: Array, f: JyvwFile) -> void:
+	_dicLoaded[key] = f
 	var intBytes := 0
 	for v in _dicLoaded:
 		intBytes += _dicLoaded[v].gpu_bytes.size()
 	if intBytes > 1 << 30:
-		_dicLoaded = {intLevel: f}
+		_dicLoaded = {key: f}
+
+
+## What tells one version from another: the original has no colour settings.
+func _version_key(intLevel: int, strColour: String) -> Array:
+	return [intLevel, strColour if intLevel < 100 else ""]
+
+
+## Go on with the version on screen.
+func _stay() -> void:
+	level = _intShown
+	level_colour = _strShown
 
 
 ## Play another version (100 = the original), staying at the same moment.
-func set_level(intLevel: int) -> void:
-	if file == null or intLevel == level:
+## colour: "16", "8", "4" or "mixed"; left out, it stays as it is.
+func set_level(intLevel: int, colour := level_colour) -> void:
+	if file == null or (intLevel == level and colour == level_colour):
 		return
 	if not file.deleted.is_empty() or file.edit_count() > 0:
 		_flash_message("This version has edits: save a copy (Ctrl+S) or undo them before switching")
 		return
 	level = intLevel
+	level_colour = colour
 	if _thread == null:
 		_show_level()
 
 
 func _show_level() -> void:
 	if not file.deleted.is_empty() or file.edit_count() > 0:
-		level = _intShown           # edited while another version was loading
-	elif _dicLoaded.has(level):
+		_stay()                     # edited while another version was loading
+	elif _dicLoaded.has(_version_key(level, level_colour)):
 		_intShown = level
-		_install(_dicLoaded[level], jyvw_path, true)
+		_strShown = level_colour
+		_install(_dicLoaded[_version_key(level, level_colour)], jyvw_path, true)
 	else:
 		_load(jyvw_path, true)
 
@@ -303,7 +335,21 @@ func step_level(intStep: int) -> void:
 		return
 	auto_level = false
 	set_level(_levels[clampi(_level_index() + intStep, 0, _levels.size() - 1)])
-	_flash_message("Version: %s" % level_name(level))
+	_flash_message("Version: %s" % version_name(level, level_colour))
+
+
+## Go to the next colour setting of the low-detail versions, at the same size.
+func step_colour() -> void:
+	if _colours.size() < 2:
+		_flash_message("No versions in several colour settings here (Encode/lowdetail.py makes them)")
+		return
+	set_level(level, _colours[(_colours.find(level_colour) + 1) % _colours.size()])
+	_flash_message("Colour setting: %s%s" % [colour_name(level_colour),
+		"   (for the low versions: press , for a smaller one)" if level >= 100 else ""])
+
+
+static func colour_name(strColour: String) -> String:
+	return strColour if strColour == "mixed" else strColour + "-bit"
 
 
 ## Where the version being played is in _levels.
@@ -316,6 +362,10 @@ func _level_index() -> int:
 
 static func level_name(intLevel: int) -> String:
 	return "full" if intLevel >= 100 else "low %d%%" % intLevel
+
+
+func version_name(intLevel: int, strColour: String) -> String:
+	return level_name(intLevel) + (" " + colour_name(strColour) if intLevel < 100 and _colours.size() > 1 else "")
 
 
 ## Auto: a smaller version after 1.5 s of playback that can't keep up, a bigger one after
@@ -702,8 +752,11 @@ func _update_hud() -> void:
 		lines.append("file %d / %d: %s   (starts %.2f s, %.2f s long)   PageUp/PageDown previous/next" % [
 			k + 1, file.segments.size(), sg.label, sg.start, sg.length])
 	if _levels.size() > 1:
-		lines.append("version: %s%s   (there are: %s)   , smaller  . bigger  A auto" % [level_name(_intShown),
+		lines.append("version: %s%s   (there are: %s)   , smaller  . bigger  A auto" % [version_name(_intShown, _strShown),
 			", auto" if auto_level else "", ", ".join(_levels.map(level_name))])
+		if _colours.size() > 1:
+			lines.append("colours of the low versions: %s   (there are: %s)   / next" % [colour_name(level_colour),
+				", ".join(_colours.map(colour_name))])
 	if file.grey or not file.matte.is_empty():
 		lines.append(("greyscale" if file.grey else "") + ("   " if file.grey and not file.matte.is_empty() else "")
 			+ ("bars: picture %dx%d in a %dx%d frame" % [file.src_width, file.src_height,
@@ -767,10 +820,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				step_level(1)
 			KEY_PERIOD:
 				step_level(-1)
+			KEY_SLASH:
+				step_colour()
 			KEY_A:
 				auto_level = not auto_level
 				_fltAutoWait = 1.0
-				_flash_message("Version: auto" if auto_level else "Version: %s" % level_name(level))
+				_flash_message("Version: auto" if auto_level else "Version: %s" % version_name(level, level_colour))
 			KEY_C:
 				if not event.ctrl_pressed:
 					_picture.visible = not _picture.visible

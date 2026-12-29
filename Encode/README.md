@@ -1003,11 +1003,21 @@ originals, for slow connections and slow machines:
 ```
 python lowdetail.py film_scenes/ --test              # try settings on short samples, recommend some
 python lowdetail.py film_scenes/ --use-test          # make the files, as recommended for each scene
-python lowdetail.py film_scenes/ --levels 50,25,10   # or choose the levels yourself
+python lowdetail.py film_scenes/                     # or make every level in every colour setting
+python lowdetail.py film_scenes/ --levels 50,25 --colour-bits 8,mixed    # or choose yourself
 ```
 
-`scene_007.jyvw` gets `scene_007_low50.jyvw`, `scene_007_low25.jyvw` and so on. The number is
-the size aimed for in percent of the original, so lower means smaller. If rounding and fewer
+`scene_007.jyvw` gets `scene_007_low50_mixed.jyvw`, `scene_007_low25_4bit.jyvw` and so on. The
+number is the size aimed for in percent of the original, so lower means smaller. The end is the
+colour setting: `16bit`, `8bit`, `4bit` or `mixed`. Without options you get 50, 25, 10 and 5% in
+all four, 16 files per original; `--use-test` makes only the recommended setting unless you add
+`--colour-bits all`.
+
+Dropping and refitting blobs is the slow part and happens once per level. Every colour setting
+is then written from those same blobs, so they are easy to compare and one run is much faster
+than one per setting. The blob count is chosen to bring `mixed` to the level's size, and the others
+come out a little bigger or smaller. 8-bit files can be slightly bigger than 16-bit ones, because
+rounding already cuts 16-bit colours to what the picture needs. If rounding and fewer
 colour bits already bring a file under a level, no blobs are dropped for it.
 
 `--test` takes a second from the middle of each file (at most 12 files of a folder,
@@ -1021,11 +1031,11 @@ levels that are already there are skipped unless the original is newer (`--redo`
 
 The `.jyvwlist` file it writes (JSON, named after the folder or file) lists every original in
 playing order with its length and size, and each version's `level`, `file`, `bytes`, `blobs`,
-`bits` (blobs per colour precision), `db` and `ssim`. Both players can open it.
+`bits` (blobs per colour precision), `db`, `ssim` and `colour` (the colour setting). Both players can open it.
 
 To switch between the versions while playing, see
-[Player/README.md](../Player/README.md#low-detail-versions) (keys `,` `.` and `A`) and
-[jyvw_web/README.md](../jyvw_web/README.md#low-detail-versions) (the Version box).
+[Player/README.md](../Player/README.md#low-detail-versions) (keys `,` `.` `/` and `A`) and
+[jyvw_web/README.md](../jyvw_web/README.md#low-detail-versions) (the Version and Colours boxes).
 
 ---
 

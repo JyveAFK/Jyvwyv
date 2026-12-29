@@ -3,16 +3,18 @@
 
     python lowdetail.py film_scenes/ --test             # try settings on short samples, recommend some
     python lowdetail.py film_scenes/ --use-test         # make the files, as the test recommended
-    python lowdetail.py film_scenes/ --levels 50,25,10  # or choose yourself
+    python lowdetail.py film_scenes/                    # or make every level in every colour setting
+    python lowdetail.py film_scenes/ --levels 50,25 --colour-bits 8,mixed   # or choose yourself
     python lowdetail.py clip.jyvw --levels 25 --colour-bits 4
 
 The input is one file, a scene folder made by encode.py, or any folder of .jyvw files. Beside
-scene_007.jyvw it writes scene_007_low50.jyvw, scene_007_low25.jyvw and so on. The number is
-the size aimed for, in percent of the original file, so a lower number is a smaller file. A
-.jyvwlist file, named after the input, lists every file with its versions, for the players.
+scene_007.jyvw it writes scene_007_low50_mixed.jyvw, scene_007_low25_4bit.jyvw and so on. The
+number is the size aimed for, in percent of the original file, so a lower number is a smaller
+file; the end says how many bits its colours take. A .jyvwlist file, named after the input, lists every file with its versions, for the players.
 
 Each level starts from the one above it. Blobs the picture misses least go first, the rest
-grow and move to hide the gaps (see jyvenc/lowdetail.py). The source video isn't needed.
+grow and move to hide the gaps (see jyvenc/lowdetail.py). That slow part is done once per
+level, and every colour setting is written from the same blobs. The source video isn't needed.
 """
 
 import argparse
@@ -36,14 +38,15 @@ from jyvenc import render as R
 from encode import fmt_time, log
 
 LIST_FORMAT = "jyvw-list"
-LOW_NAME = re.compile(r"_low\d+$")
+LOW_NAME = re.compile(r"_low\d+(_(\d+bit|mixed))?$")     # without the end: made before there were colour settings
+COLOURS = ("16", "8", "4", "mixed")
 TEST_FOLDER = "lowdetail_test"
 FEWER = 1.08                         # the fewer blobs are left, the more bytes each takes
 CLOSE, SOFT = 0.95, 0.88             # SSIM: from here on a level looks close to the original / soft but fine
 
 
-def low_path(path, level):
-    return f"{os.path.splitext(path)[0]}_low{level}.jyvw"
+def low_path(path, level, mode):
+    return f"{os.path.splitext(path)[0]}_low{level}_{mode if mode == 'mixed' else mode + 'bit'}.jyvw"
 
 
 def find_files(path):
@@ -106,7 +109,7 @@ def write_list(path, files, known):
                                   levels=[])
         e["bytes"] = os.path.getsize(f)
         e["levels"] = sorted((v for v in e["levels"] if os.path.exists(os.path.join(base, v["file"]))),
-                             key=lambda v: -v["level"])
+                             key=lambda v: (-v["level"], ("32", *COLOURS).index(v.get("colour", "mixed"))))
         entries.append(e)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -136,8 +139,10 @@ def make_level(low, level, in_size, a, bytes_per_blob, trial):
     return True
 
 
-def process(path, levels, mode, a, dev, list_path, known, files):
-    """Write the levels of one file."""
+def process(path, levels, modes, a, dev, list_path, known, files):
+    """Write the levels of one file, each in every colour setting of modes. All settings of a
+    level start from the same blobs, so their sizes differ a little; the blob
+    count is chosen so that mixed (or without it the first one asked for) gets the level's size."""
     d = SIO.load_jyvw(path)
     in_size, n = os.path.getsize(path), d["rows"].shape[0]
     low = LD.LowDetail(d, dev, a.width, a.batch, log=log)
@@ -145,11 +150,12 @@ def process(path, levels, mode, a, dev, list_path, known, files):
     rel = os.path.relpath(os.path.abspath(path), base).replace(os.sep, "/")
     tmp = path + ".trial"
     per_blob = None
+    main_mode = "mixed" if "mixed" in modes else modes[0]
 
     def trial():
         # rounded and compressed like the real thing, so the size is right
         had = low.bits
-        low.choose_bits(mode, low.aim())
+        low.choose_bits(main_mode, low.aim())
         size = low.save(tmp, low.aim(), passes=1)
         low.bits = had
         os.remove(tmp)
@@ -160,20 +166,24 @@ def process(path, levels, mode, a, dev, list_path, known, files):
             log(f"[low] {level}%: the level above is already this small, so it is left out")
             continue
         exact, had = low.rows, low.bits
-        low.choose_bits(mode, low.aim())
-        if low.bits is not None:
-            low.refit(iterations(a, low) // 4, start=0.4)
-        out = low_path(path, level)
-        size = low.save(out, low.aim())
-        db, ss = low.file_quality(out)
-        per_blob = (size - SIO.HEADER_V4) / low.n
-        v = dict(level=level, file=os.path.relpath(os.path.abspath(out), base).replace(os.sep, "/"), bytes=size,
-                 blobs=low.n, bits=bits_counts(low.bits, low.n), db=round(db, 2), ssim=round(ss, 4), colour=mode)
-        log(f"[save] {out}: {size / 1024:.1f} KiB ({100 * size / in_size:.0f}% of the original), {low.n} of {n} blobs, "
-            f"colours {CB.describe(low.bits) or '16-bit'}, SSIM {ss:.3f}, {db:.2f} dB vs the original")
-        write_list(list_path, files, known)
-        known[rel]["levels"] = [x for x in known[rel]["levels"] if x["level"] != level] + [v]
-        write_list(list_path, files, known)
+        for mode in modes:
+            low.rows, low.bits = exact, had
+            low.choose_bits(mode, low.aim())
+            if mode in ("4", "mixed"):                # let the blobs settle around their coarser colours
+                low.refit(iterations(a, low) // 4, start=0.4)
+            out = low_path(path, level, mode)
+            size = low.save(out, low.aim())
+            db, ss = low.file_quality(out)
+            if mode == main_mode:
+                per_blob = (size - SIO.HEADER_V4) / low.n
+            v = dict(level=level, file=os.path.relpath(os.path.abspath(out), base).replace(os.sep, "/"), bytes=size,
+                     blobs=low.n, bits=bits_counts(low.bits, low.n), db=round(db, 2), ssim=round(ss, 4), colour=mode)
+            log(f"[save] {out}: {size / 1024:.1f} KiB ({100 * size / in_size:.0f}% of the original), {low.n} of {n} blobs, "
+                f"colours {CB.describe(low.bits) or '16-bit'}, SSIM {ss:.3f}, {db:.2f} dB vs the original")
+            write_list(list_path, files, known)
+            known[rel]["levels"] = [x for x in known[rel]["levels"]
+                                    if (x["level"], x.get("colour", "mixed")) != (level, mode)] + [v]
+            write_list(list_path, files, known)
         low.rows, low.bits = exact, had
 
 
@@ -231,7 +241,7 @@ def test_file(path, levels, a, dev, out_dir):
         aim, res = low.aim(), []
         low.bits = None
         r, b, g = low.rounded(aim)
-        for mode in ("16", "8", "4", "mixed"):
+        for mode in COLOURS:
             low.choose_bits(mode, aim)
             size = write(r, b, g)
             f = SIO.load_jyvw(tmp)
@@ -276,7 +286,7 @@ def recommend(rows):
     levels = sorted({r["level"] for r in rows}, reverse=True)
     at = lambda level, mode: next(r for r in rows if r["level"] == level and r["colour"] == mode)
     # the smallest colour setting that costs at most half a dB at any level
-    fits = [m for m in ("16", "8", "4", "mixed") if all(at(v, m)["db"] >= at(v, "16")["db"] - 0.5 for v in levels)]
+    fits = [m for m in COLOURS if all(at(v, m)["db"] >= at(v, "16")["db"] - 0.5 for v in levels)]
     colour = min(fits, key=lambda m: sum(at(v, m)["percent"] for v in levels))
     good = [v for v in levels if at(v, colour)["ssim"] >= SOFT]
     return dict(colour=colour, levels=good or levels[:1])
@@ -305,7 +315,7 @@ def run_test(files, levels, a, dev, out_dir):
     for r in results:
         lines.append(r["file"])
         lines.append(f"  {'level':>5} {'blobs':>7}  " + "".join(f"{m + ('-bit' if m != 'mixed' else ''):>22}"
-                                                                  for m in ("16", "8", "4", "mixed")))
+                                                                  for m in COLOURS))
         for level in sorted({x["level"] for x in r["results"]}, reverse=True):
             row = [x for x in r["results"] if x["level"] == level]
             best = next(x for x in row if x["colour"] == r["colour"])
@@ -325,9 +335,10 @@ def run_test(files, levels, a, dev, out_dir):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("input", help="a .jyvw file, a scene folder from encode.py, or a folder of .jyvw files")
-    p.add_argument("--levels", default="", help="sizes to make, in percent of the original file (default 50,25,10; with --test 50,25,10,5)")
-    p.add_argument("--colour-bits", default="mixed", choices=["mixed", "16", "8", "4", "32"],
-                   help="bits per colour value: mixed = as few as the picture allows, blob by blob (default)")
+    p.add_argument("--levels", default="", help="sizes to make, in percent of the original file (default 50,25,10,5)")
+    p.add_argument("--colour-bits", default="", help="bits per colour value: 16, 8, 4, mixed (as few "
+                   "as the picture allows, blob by blob) or several, such as 8,mixed. Each gets its own files. Default: "
+                   "all = 16,8,4,mixed, or with --use-test the recommended one")
     p.add_argument("--test", action="store_true", help="only try levels and colour bits on a short sample of each file, "
                    f"and recommend settings (results and pictures go in a {TEST_FOLDER} folder)")
     p.add_argument("--use-test", action="store_true", help="use what --test recommended for each file")
@@ -344,11 +355,14 @@ def main():
     from jyvenc import logfile
     logfile.start(a.log)
     try:
-        levels = sorted({int(x) for x in (a.levels or ("50,25,10,5" if a.test else "50,25,10")).split(",")}, reverse=True)
+        levels = sorted({int(x) for x in (a.levels or "50,25,10,5").split(",")}, reverse=True)
         if not all(1 <= v <= 99 for v in levels):
             raise ValueError
     except ValueError:
         p.error("--levels takes percentages from 1 to 99, such as 50,25,10")
+    modes = list(COLOURS) if a.colour_bits in ("", "all") else list(dict.fromkeys(a.colour_bits.replace(" ", "").split(",")))
+    if not set(modes) <= {"32", *COLOURS}:
+        p.error("--colour-bits takes 16, 8, 4, 32, mixed or all, or several with commas between them")
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
     torch.manual_seed(0)
     try:
@@ -370,20 +384,20 @@ def main():
         t0 = time.time()
         for i, f in enumerate(files):
             use = by_name.get(os.path.basename(f), tested.get("overall"))
-            want, mode = (use["levels"], use["colour"]) if use and not a.levels else (levels, a.colour_bits)
-            if use:
-                mode = use["colour"]
+            want = use["levels"] if use and not a.levels else levels
+            colours = [use["colour"]] if use and not a.colour_bits else modes
             rel = os.path.relpath(os.path.abspath(f), os.path.dirname(os.path.abspath(list_path))).replace(os.sep, "/")
-            have = {v["level"] for v in known.get(rel, {}).get("levels", []) if v.get("colour") == mode
-                    and os.path.exists(low_path(f, v["level"]))
-                    and os.path.getmtime(low_path(f, v["level"])) >= os.path.getmtime(f)}
-            if not a.redo and set(want) <= have:
+            have = {(v["level"], v.get("colour")) for v in known.get(rel, {}).get("levels", [])
+                    if os.path.exists(low_path(f, v["level"], v.get("colour", "mixed")))
+                    and os.path.getmtime(low_path(f, v["level"], v.get("colour", "mixed"))) >= os.path.getmtime(f)}
+            if not a.redo and {(v, m) for v in want for m in colours} <= have:
                 log(f"[low] {i + 1}/{len(files)} {f}: already done (--redo makes it again)")
                 continue
-            log(f"[low] {i + 1}/{len(files)} {f}: {os.path.getsize(f) / 1024:.1f} KiB, levels {', '.join(map(str, want))}")
+            log(f"[low] {i + 1}/{len(files)} {f}: {os.path.getsize(f) / 1024:.1f} KiB, levels {', '.join(map(str, want))}, "
+                f"colours {', '.join(colours)}")
             if rel in known and os.path.getsize(f) != known[rel]["bytes"]:
                 del known[rel]                          # the file was encoded again: old facts are out of date
-            process(f, want, mode, a, dev, list_path, known, files)
+            process(f, want, colours, a, dev, list_path, known, files)
             el = time.time() - t0
             log(f"[low] {i + 1}/{len(files)} done, ETA {fmt_time(el / (i + 1) * (len(files) - i - 1))}")
         write_list(list_path, files, known)

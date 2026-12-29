@@ -26,6 +26,7 @@ const _F32_FIELDS := {0: 0, 1: 1, 2: 2, 23: 3, 4: 4, 5: 5}
 const GROUP_FLOATS := 9
 ## Colour bits a blob can have, in file order, and how the 4- and 8-bit codes turn into
 ## colours (see Encode/jyvenc/colour_bits.py).
+const COLOURS: Array[String] = ["32", "16", "8", "4", "mixed"]    ## colour settings of low-detail versions
 const BITS: Array[int] = [4, 8, 16, 32]
 const COLOUR_EPS := 0.001
 const DRIFT_MAX := 8.0
@@ -1148,10 +1149,11 @@ static func _list_entries(path: String) -> Dictionary:
 	for e in info.files:
 		var versions := {}
 		if FileAccess.file_exists(dir.path_join(e.file)):
-			versions[100] = dir.path_join(e.file)
+			_add_version(versions, 100, "", dir.path_join(e.file))
 		for v in e.get("levels", []):
 			if FileAccess.file_exists(dir.path_join(v.file)):
-				versions[int(v.level)] = dir.path_join(v.file)
+				var c := low_colour(v.file)
+				_add_version(versions, int(v.level), c if not c.is_empty() else str(v.get("colour", "mixed")), dir.path_join(v.file))
 		if versions.is_empty():
 			print("[jyvw]   %s is listed but not there, skipped" % e.file)
 			continue
@@ -1159,23 +1161,50 @@ static func _list_entries(path: String) -> Dictionary:
 	return {"entries": out, "stream": false}
 
 
-## The 25 in scene_007_low25.jyvw, or 0 for an original.
-static func low_level(file_name: String) -> int:
+## The parts of scene_007_low25_4bit.jyvw: [name of the original without ending, level,
+## colour setting], or [] for an original.
+static func _low_parts(file_name: String) -> Array:
 	var base := file_name.get_file().get_basename()
 	var at := base.rfind("_low")
-	var num := base.substr(at + 4) if at >= 0 else ""
-	return int(num) if num.is_valid_int() else 0
+	if at < 0:
+		return []
+	var parts := base.substr(at + 4).split("_")
+	if not parts[0].is_valid_int() or int(parts[0]) <= 0 or parts.size() > 2:
+		return []
+	var c := "" if parts.size() < 2 else parts[1].trim_suffix("bit")
+	if parts.size() == 2 and not COLOURS.has(c):
+		return []
+	return [base.substr(0, at), int(parts[0]), c]
 
 
-## scene_007_low25.jyvw -> scene_007.jyvw (an original stays as it is).
+## The 25 in scene_007_low25_4bit.jyvw, or 0 for an original.
+static func low_level(file_name: String) -> int:
+	var parts := _low_parts(file_name)
+	return parts[1] if not parts.is_empty() else 0
+
+
+## The colour setting of a low-detail version: "4" for scene_007_low25_4bit.jyvw, "mixed" for
+## _mixed, "" for an original or a file from before there were several settings.
+static func low_colour(file_name: String) -> String:
+	var parts := _low_parts(file_name)
+	return parts[2] if not parts.is_empty() else ""
+
+
+## scene_007_low25_4bit.jyvw -> scene_007.jyvw (an original stays as it is).
 static func original_name(file_name: String) -> String:
-	if low_level(file_name) == 0:
-		return file_name
-	return file_name.substr(0, file_name.rfind("_low")) + "." + file_name.get_extension()
+	var parts := _low_parts(file_name)
+	return file_name if parts.is_empty() else parts[0] + "." + file_name.get_extension()
 
 
-## The clips in a folder: original file name -> {level: path}, level 100 being the original
-## and 25 its _low25 version. The original itself may be missing.
+static func _add_version(versions: Dictionary, level: int, colour: String, file_path: String) -> void:
+	if not versions.has(level):
+		versions[level] = {}
+	versions[level][colour] = file_path
+
+
+## The clips in a folder: original file name -> {level: {colour setting: path}}. Level 100 is
+## the original (its colour setting is ""), 25 the _low25 versions. The original itself may be
+## missing.
 static func versions_in(dir: String) -> Dictionary:
 	var out := {}
 	for f in DirAccess.get_files_at(dir):
@@ -1184,8 +1213,20 @@ static func versions_in(dir: String) -> Dictionary:
 		var clip := original_name(f)
 		if not out.has(clip):
 			out[clip] = {}
-		out[clip][low_level(f) if low_level(f) > 0 else 100] = dir.path_join(f)
+		_add_version(out[clip], low_level(f) if low_level(f) > 0 else 100, low_colour(f), dir.path_join(f))
 	return out
+
+
+## The file to play when `level` and `colour` are asked for: the level as in pick_level, and
+## of its files the one with that colour setting, else mixed, else any.
+static func pick_version(versions: Dictionary, level: int, colour: String) -> String:
+	if versions.is_empty():
+		return ""
+	var files: Dictionary = versions[pick_level(versions, level)]
+	for c in [colour, "mixed", ""]:
+		if files.has(c):
+			return files[c]
+	return files.values()[0]
 
 
 ## The version to play when `level` is asked for: that one, else the next bigger one there
@@ -1202,8 +1243,8 @@ static func pick_level(versions: Dictionary, level: int) -> int:
 ## Every file in a folder joined end to end into one clip (see folder_entries for the
 ## order). Each file keeps to its own slot, as in Encode/jyvenc/assemble.py, so the joins
 ## are clean cuts. progress.call(text) is called as files load (from any thread).
-## level: which version of each file to load (see pick_level).
-static func load_folder(dir: String, progress := Callable(), level := 100) -> JyvwFile:
+## level, colour: which version of each file to load (see pick_version).
+static func load_folder(dir: String, progress := Callable(), level := 100, colour := "mixed") -> JyvwFile:
 	var t_begin := Time.get_ticks_msec()
 	var R := JyvwFile.new()
 	R.path = dir
@@ -1221,7 +1262,7 @@ static func load_folder(dir: String, progress := Callable(), level := 100) -> Jy
 		if progress.is_valid():
 			progress.call(msg)
 		var versions: Dictionary = entries[k].get("versions", {})
-		var f := JyvwFile.load_file(versions[pick_level(versions, level)] if not versions.is_empty() else entries[k].path)
+		var f := JyvwFile.load_file(pick_version(versions, level, colour) if not versions.is_empty() else entries[k].path)
 		if not f.is_valid():
 			return R._fail("%s: %s" % [entries[k].label, f.error])
 		files.append(f)

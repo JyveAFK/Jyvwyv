@@ -174,6 +174,8 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
         <div id="level-row" hidden>
           <div class="label"><label for="level">Version</label><output id="level-now"></output></div>
           <select id="level"></select>
+          <div class="label" id="colour-label"><label for="colour">Colours of the low versions</label></div>
+          <select id="colour"></select>
         </div>
         <div class="file-row">
           <label class="file-btn" for="file">Open .jyvw…</label>
@@ -971,13 +973,15 @@ function streamMedia(man, source, name) {
 // at its smallest version; after that each one gets the biggest that the measured download
 // speed can keep up with, and a better one if there's time left before it has been played.
 const FULL = 100;
+const COLOURS = ["32", "16", "8", "4", "mixed"];       // colour settings the low versions can come in
+const colourName = (c) => c === "mixed" ? "Mixed 4, 8 and 16-bit" : `${c}-bit`;
 const levelName = (v) => v >= FULL ? "Full" : `Low ${v}%`;
 
 function listMedia(list, source, name) {
   if (list.format !== "jyvw-list" || !list.files?.length) throw new Error("That isn't a JyveWyve list (format should be jyvw-list).");
   let start = 0;
   const parts = list.files.map((f, i) => {
-    const variant = (level, e) => ({ level, file: e.file, bytes: e.bytes, state: "idle", gpu: null, used: 0, got: 0, t0: 0, abort: null });
+    const variant = (level, e) => ({ level, colour: level < FULL ? e.colour || "mixed" : "", file: e.file, bytes: e.bytes, state: "idle", gpu: null, used: 0, got: 0, t0: 0, abort: null });
     const variants = [variant(FULL, f), ...(f.levels || []).map((e) => variant(e.level, e))].sort((a, b) => a.level - b.level);
     const p = { i, start, length: f.length, variants };
     start += f.length;
@@ -988,12 +992,28 @@ function listMedia(list, source, name) {
               srcW: f0.source_size[0], srcH: f0.source_size[1] };
   const LOOKAHEAD = 12, KEEP = 8, SPARE = 1.3;     // seconds, versions, times the bytes per second needed
   let downloaded = 0, rate = 0, lastWant = "", stalledSince = 0;
+  // one file per level: the one in the chosen colour setting, else mixed, else any
+  const setOf = (p) => {
+    const byLevel = new Map();
+    const rank = (v) => v.colour === colourChoice ? 0 : v.colour === "mixed" ? 1 : 2;
+    for (const v of p.variants) {
+      const had = byLevel.get(v.level);
+      if (!had || rank(v) < rank(had)) byLevel.set(v.level, v);
+    }
+    return [...byLevel.values()];
+  };
   const best = (p) => {                            // the version to draw now: the wanted one, else what there is
-    const ready = p.variants.filter((v) => v.state === "ready");
+    let ready = setOf(p).filter((v) => v.state === "ready");
+    if (!ready.length) ready = p.variants.filter((v) => v.state === "ready");
     if (levelChoice === "auto") return ready.at(-1);
     return ready.find((v) => v.level >= levelChoice) || ready.at(-1);
   };
-  const usable = (p) => { const u = p.variants.filter((v) => v.state !== "error"); return u.length ? u : p.variants; };
+  const usable = (p) => {
+    const u = setOf(p).filter((v) => v.state !== "error");
+    if (u.length) return u;
+    const any = p.variants.filter((v) => v.state !== "error");
+    return any.length ? any : p.variants;
+  };
   const wanted = (p, urgent = false) => {
     const u = usable(p);
     if (levelChoice !== "auto") return u.find((v) => v.level >= levelChoice) || u.at(-1);
@@ -1036,7 +1056,8 @@ function listMedia(list, source, name) {
     kind: "list", name, h, parts, n: list.files.reduce((a, f) => a + f.blobs, 0), G: 0,
     bytes: list.files.reduce((a, f) => a + f.bytes, 0),
     levels: [...new Set(parts.flatMap((p) => p.variants.map((v) => v.level)))].sort((a, b) => b - a),
-    sizeAt: (level) => parts.reduce((a, p) => a + (p.variants.find((v) => v.level >= level) || p.variants.at(-1)).bytes, 0),
+    colours: COLOURS.filter((c) => parts.some((p) => p.variants.some((v) => v.colour === c))),
+    sizeAt: (level) => parts.reduce((a, p) => a + (setOf(p).find((v) => v.level >= level) || setOf(p).at(-1)).bytes, 0),
     get downloaded() { return downloaded; },
     get rate() { return rate; },
     shown: null,
@@ -1058,12 +1079,12 @@ function listMedia(list, source, name) {
         ends.set(p, wait);
       }
       // a download nobody waits for any more (after a jump, or another version was picked)
-      const want = `${levelChoice}/${cur.i}`;
+      const want = `${levelChoice}/${colourChoice}/${cur.i}`;
       if (want !== lastWant) {
         lastWant = want;
         for (const p of parts) {
           const v = loadingOf(p);
-          if (v && (!ahead.includes(p) || (levelChoice !== "auto" && best(p) && v !== wanted(p)))) drop(v);
+          if (v && (!ahead.includes(p) || (levelChoice !== "auto" && best(p) && v !== wanted(p)) || (best(p) && !setOf(p).includes(v)))) drop(v);
         }
       }
       if (!best(cur)) {
@@ -1092,7 +1113,8 @@ function listMedia(list, source, name) {
               let v = wanted(p);
               if (levelChoice === "auto") {
                 const secs = Math.max(round ? LOOKAHEAD : ends.get(p), 0);
-                v = usable(p).findLast((x) => x.level > b.level && x.bytes * SPARE <= rate * secs);
+                const had = setOf(p).includes(b) ? b.level : 0;      // 0: only there in another colour setting
+                v = usable(p).findLast((x) => x.level > had && x.bytes * SPARE <= rate * secs);
               }
               if (v && v !== b && v.state === "idle") { load(p, v); break; }
             }
@@ -1171,6 +1193,7 @@ const stage = $("stage"), overlay = $("overlay"), statusEl = $("status");
 let media = null, playing = true, time = 0, lastNow = performance.now();
 let speed = 1, scale = 1, scrubbing = false, dirty = true, fpsAvg = 0, slowNet = false, buffering = false;
 let levelChoice = "auto";        // which version of a list's files to play: "auto" or a level (100 = full)
+let colourChoice = "mixed";      // and in which colour setting
 
 const logMap = (v, lo, hi) => lo * Math.pow(hi / lo, v / 1000);
 const logInv = (x, lo, hi) => Math.round(1000 * Math.log(x / lo) / Math.log(hi / lo));
@@ -1230,7 +1253,8 @@ function onStreamChange() {
   if (dl) dl.textContent = media.kind === "list" ? kb(media.downloaded) : `${kb(media.downloaded)} of ${kb(media.bytes)}`;
   const ri = $("rate-info");
   if (ri) ri.textContent = media.rate ? `${kb(media.rate)}/s` : "–";
-  if (media.kind === "list") $("level-now").textContent = media.shown ? `playing: ${levelName(media.shown.level)}` : "";
+  if (media.kind === "list") $("level-now").textContent = media.shown ? `playing: ${levelName(media.shown.level)}` +
+    (media.shown.colour && media.colours.length > 1 ? `, ${media.shown.colour === "mixed" ? "mixed" : media.shown.colour + "-bit"}` : "") : "";
 }
 
 function layout() {
@@ -1283,6 +1307,11 @@ function fillLevels() {
   $("level").innerHTML = `<option value="auto">Auto: by download speed</option>` + levels.map((v) =>
     `<option value="${v}">${levelName(v)} · ${kb(media.sizeAt(v))}</option>`).join("");
   $("level").value = String(levelChoice);
+  const colours = media.colours || [];
+  $("colour-label").hidden = $("colour").hidden = colours.length < 2;
+  if (colours.length && !colours.includes(colourChoice)) colourChoice = colours.at(-1);
+  $("colour").innerHTML = colours.map((c) => `<option value="${c}">${colourName(c)}</option>`).join("");
+  $("colour").value = colourChoice;
 }
 
 function setMedia(m) {
@@ -1386,6 +1415,11 @@ $("stream-form").addEventListener("submit", (e) => {
   if (url) loadStreamUrl(url, url);
 });
 $("slow-net").addEventListener("change", (e) => { slowNet = e.target.checked; });
+$("colour").addEventListener("change", (e) => {
+  colourChoice = e.target.value;
+  fillLevels();                    // the sizes differ
+  dirty = true;
+});
 $("level").addEventListener("change", (e) => {
   levelChoice = e.target.value === "auto" ? "auto" : +e.target.value;
   dirty = true;
