@@ -27,7 +27,7 @@ How-to docs: [Encode/README.md](Encode/README.md) (install, options, recipes),
 | `stream.py` | Cuts a `.jyvw` into short parts plus `manifest.json` for streaming | `jyvenc/stream.py` |
 | `shrink.py` | Makes a smaller `.jyvw` from an existing one, no source needed | `lowdetail`, `colour_bits`, `io` |
 | `lowdetail.py` | Writes low-detail versions (`_low50_mixed`, `_low25_4bit`, …: every level in every colour setting) beside a file or every scene in a folder, plus a `.jyvwlist`; `--test` tries settings on short samples and recommends some | `lowdetail`, `colour_bits`, `io`, `assemble.read_scene_list` |
-| `sound.py` | Adds the source video's sound to files, scene folders and stream folders already encoded (one `.ogg` beside them) | `jyvenc/sound.py` |
+| `sound.py` | Adds the source video's sound to files, scene folders and stream folders already encoded (three files beside them: regular, and low ones for slow connections) | `jyvenc/sound.py` |
 | `play.py` | Reference player: renders a `.jyvw` to mp4 / png / frames at any size, fps, speed | `model`, `render`, `light`, `io` |
 
 ## Encode/jyvenc/ — the library
@@ -64,7 +64,7 @@ comparison), and `make_*_clip.py`
 | `jyvw/jyvw_player.gd` | `JyvwPlayer` Control: playback, keys, HUD, drag-and-drop, folders (`_start_film`, `_update_film`), low-detail versions by hand or Auto and their colour settings (`set_level`, `step_colour`, `_auto_level`), zoom, black bars, loop, sharpening. Owns the renderer, debug panel and picture panel |
 | `jyvw/jyvw_film.gd` | `JyvwFilm`: a folder or `.jyvwlist` played scene by scene: loads the next scenes in background threads, lets go of passed ones, picks each scene's version |
 | `jyvw/jyvw_file.gd` | `JyvwFile`: reads `.jyvw` into the GPU column layout, lists what a folder plays (`folder_entries`), joins folders into one clip (`load_folder`: stream folders and the offline renderer), blob queries, editing with undo, `save_as` |
-| `jyvw/jyvw_sound.gd` | `JyvwSound`: finds and plays the `.ogg` of a clip or film; the player's clock follows it (`advance`) |
+| `jyvw/jyvw_sound.gd` | `JyvwSound`: finds and plays the sound of a clip or film, high or low; the player's clock follows it (`advance`) |
 | `jyvw/jyvw_renderer.gd` | `JyvwRenderer`: runs the two compute passes, changing files without a hitch (`keep_files`, `show_file`), light buffer, LUT textures, picking, offline read-back |
 | `jyvw/jyvw_slice_bin.glsl` | Pass 1: slice each blob at t and bin it into 16×16 tiles |
 | `jyvw/jyvw_raster.glsl` | Pass 2: blend each tile's blobs; light track, picture adjustments, debug views |
@@ -100,7 +100,7 @@ jsDelivr. `samples/` holds base64 copies of clips (`.jyvw.txt`) two stream folde
   `jyvw_slice_bin.glsl` and the web shader.
 - **Player key, HUD or panel:** `Player/jyvw/jyvw_player.gd`; editing tools in
   `jyvw_debug.gd`; picture options in `jyvw_picture.gd` plus `jyvw_raster.glsl`.
-- **Sound:** `Encode/jyvenc/sound.py` (where files go, and the `sound` / `sound_start` keys), `Player/jyvw/jyvw_sound.gd`
+- **Sound:** `Encode/jyvenc/sound.py` (which files there are (`KINDS`), where they go, and the `sound` / `sound_start` keys), `Player/jyvw/jyvw_sound.gd`
   and `sound` in `jyvw_web/index.html`, which follow the same rules.
 - **Checking a change on a real GPU:** `Encode/tools/gpu_test.py`.
 - **Checking quality:** `Encode/tools/eval_jyvw.py`, or `play.py` to render frames.

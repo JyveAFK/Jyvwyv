@@ -64,7 +64,7 @@ def main():
     ogg = SND.beside(src)
     if os.path.exists(ogg):
         SND.add_to_stream(a.output, ogg)
-        log(f"[stream] with the sound of {ogg} ({os.path.getsize(ogg) / 1024:.1f} KiB)")
+        log(f"[stream] with the sound of {ogg} and its low versions")
     log(f"[stream] wrote {os.path.join(a.output, 'manifest.json')}")
 
 

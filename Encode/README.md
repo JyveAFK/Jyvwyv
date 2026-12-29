@@ -423,7 +423,7 @@ film/
   scenes/scene_001_0.00-4.20s.jyvw  one playable file per scene (times start at 0.0)
   scenes/scene_002_4.20-9.85s.jyvw ...
   previews/scene_001.png ...        target | render for each scene, plus final.png
-  film.ogg                          the sound, for the whole film
+  film.ogg                          the sound, for the whole film (and film_low.ogg, film_low.opus)
   scenes.json                       cut points, settings, size and quality per scene
   run.txt                           the log (each run is added to the end)
 ```
@@ -476,9 +476,17 @@ they looped; list one twice for two passes. Still images can't be assembled.
 
 ### Sound
 
-`encode.py` saves the video's sound as one Ogg Vorbis file beside the output: `clip.ogg` for
-`clip.jyvw`, `film/film.ogg` for a scene folder. Both players find it by its name. `--no-sound`
-leaves it out.
+`encode.py` saves the video's sound beside the output, three times. `--no-sound` leaves it out.
+
+| File | | Size | Played by |
+|---|---|---|---|
+| `clip.ogg` | Vorbis, stereo | about 128 kbit/s, 60 MB an hour | both players: the regular one |
+| `clip_low.opus` | Opus, mono | about 32 kbit/s, 14 MB an hour | the web player, on slow connections |
+| `clip_low.ogg` | Vorbis, mono | about 40 kbit/s, 18 MB an hour | Godot, and browsers without Opus |
+
+Opus sounds better at low sizes, but Godot can't play it yet. In a scene folder the files are
+`film/film.ogg` and so on. Both players find them by name or in the lists, and **Shift+V** jumps
+between high and low.
 
 For files you already have, `sound.py` adds it without encoding the picture again:
 
@@ -491,14 +499,17 @@ python sound.py clip.jyvw clip.mp4             # a single file (add --start if i
 python sound.py film_stream/ film.mp4          # a stream folder
 ```
 
-- One file covers the whole film, so sound runs on across cuts, and changing versions doesn't
+- Each file covers the whole film, so sound runs on across cuts, and changing versions doesn't
   touch it. It keeps the source's timing: scenes that aren't encoded yet are skipped in both.
-- It is stereo at about 128 kbit/s (`--quality`), roughly 60 MB an hour.
-- `lowdetail.py` names it in the `.jyvwlist` (`"sound"`), and `stream.py` copies it into the
-  stream folder and names it in `manifest.json`. That is where the web player looks.
+- `--quality` sets the size of the stereo file only. Opus is encoded at its slowest, best setting. Vorbis has
+  no such setting: better sound takes a bigger file.
+- `lowdetail.py` names the files in the `.jyvwlist`, and `stream.py` copies them into the stream
+  folder and names them in `manifest.json`: `"sound": [{"file": "film.ogg", "level": "high", "codec": "vorbis",
+  "channels": 2, "bytes": ...}, ...]`. A player takes the first file of the level it wants whose codec it can play.
+- Films that got their sound before there were low versions: run `sound.py` on them again.
 - `assemble.py` joins the clips' sound in the same order, with silence for clips that have none.
 - Low-detail versions of a file use the original's sound.
-- An `.ogg` that these tools didn't make is never replaced, unless you use `sound.py --force`.
+- A sound file that these tools didn't make is never replaced, unless you use `sound.py --force`.
 
 A video with a variable frame rate can drift, because the encoder gives every frame the same length.
 

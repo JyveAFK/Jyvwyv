@@ -1,12 +1,21 @@
-"""The soundtrack: one Ogg Vorbis file beside a clip or film, in the clip's own time (0.0 s of the
-sound is the clip's first frame), so players only have to play both together.
+"""The soundtrack: files beside a clip or film, in the clip's own time (0.0 s of the sound is the
+clip's first frame), so players only have to play both together. The same sound comes three times:
+
+    clip.ogg               Vorbis, stereo: the regular one
+    clip_low.ogg           Vorbis, mono, about 40 kbit/s: for slow connections, plays anywhere
+    clip_low.opus          Opus, mono, about 32 kbit/s: the same and better, where Opus plays
+                           (browsers; Godot can't yet)
 
 Where it is and how players find it:
 
-    clip.jyvw              clip.ogg beside it (its low-detail versions use the same file)
-    film/ (scene folder)   film/film.ogg
-    film.jyvwlist          "sound": the file; "sound_start" of each file: where it starts in the sound
-    film_stream/           manifest.json "sound": the file (sound.ogg)
+    clip.jyvw              clip.ogg and so on beside it (its low-detail versions use the same files)
+    film/ (scene folder)   film/film.ogg and so on
+    film.jyvwlist          "sound": the files, see describe(); "sound_start" of each .jyvw: where it
+                           starts in the sound
+    film_stream/           manifest.json "sound": the files (sound.ogg and so on)
+
+In a list, players take the first file of the level they want whose codec they can play. A file
+that names its sound as plain text ("sound": "film.ogg") has only the regular one.
 
 Nothing here touches the blobs, so sound can be added to a finished film.
 """
@@ -20,6 +29,9 @@ import subprocess
 
 TAG = "jyvenc"                      # in the file's metadata, so only our own files are replaced
 RATE = 48000
+OPUS_RATE = 32000                   # bits per second
+# level, codec, what the name adds, channels
+KINDS = (("high", "vorbis", ".ogg", 2), ("low", "opus", "_low.opus", 1), ("low", "vorbis", "_low.ogg", 1))
 
 
 class SoundError(Exception):
@@ -71,20 +83,56 @@ def is_ours(path):
         return f"encoded_by={TAG}".encode() in fh.read(65536).lower()
 
 
-def check_free(path, force=False):
-    if os.path.exists(path) and not force and not is_ours(path):
-        raise SoundError(f"{path} is already there and wasn't made by this tool, so it is left alone "
-                         f"(sound.py --force replaces it)")
+def all_files(ogg):
+    """The files that go with film.ogg, itself first: one per KINDS."""
+    return [os.path.splitext(ogg)[0] + end for _, _, end, _ in KINDS]
 
 
-def _encode_args(quality, tmp):
-    return ["-ac", "2", "-ar", str(RATE), "-c:a", "libvorbis", "-q:a", f"{quality:g}", "-map_metadata", "-1",
-            "-metadata", f"encoded_by={TAG}", "-f", "ogg", tmp]
+def check_free(ogg, force=False):
+    for path in all_files(ogg):
+        if os.path.exists(path) and not force and not is_ours(path):
+            raise SoundError(f"{path} is already there and wasn't made by this tool, so it is left alone "
+                             f"(sound.py --force replaces it)")
+
+
+def _outputs(ogg, quality, *before):
+    """ffmpeg arguments that write every kind at once, to temporary files. before: arguments
+    each of them needs."""
+    out = []
+    for (level, codec, _, channels), path in zip(KINDS, all_files(ogg)):
+        out += [*before, "-ac", str(channels)]
+        if codec == "opus":
+            # 10 is its slowest and best setting
+            out += ["-ar", "48000", "-c:a", "libopus", "-b:a", str(OPUS_RATE), "-vbr", "constrained",
+                    "-compression_level", "10", "-application", "audio"]
+        elif level == "low":
+            # nothing above 16 kHz: at this size the bits are better spent below it
+            out += ["-ar", "32000", "-c:a", "libvorbis", "-b:a", "40k"]
+        else:
+            out += ["-ar", str(RATE), "-c:a", "libvorbis", "-q:a", f"{quality:g}"]
+        out += ["-map_metadata", "-1", "-metadata", f"encoded_by={TAG}", "-f", "ogg", path + ".tmp"]
+    return out
+
+
+def _finish(ogg, ok):
+    """Put the finished files in place, or clean up. Returns whether they are all there."""
+    files = all_files(ogg)
+    ok = ok and all(os.path.exists(p + ".tmp") and os.path.getsize(p + ".tmp") > 0 for p in files)
+    for p in files:
+        if ok:
+            os.replace(p + ".tmp", p)
+        elif os.path.exists(p + ".tmp"):
+            os.remove(p + ".tmp")
+    return ok
+
+
+def _sizes(ogg):
+    return ", ".join(f"{os.path.basename(p)} {os.path.getsize(p) / 1024:.1f} KiB" for p in all_files(ogg))
 
 
 def extract(source, out, duration, fps, start=0.0, track=1, quality=4.0, force=False, log=print):
-    """Save `duration` clip seconds of a video's sound, from `start`, as out. Returns True, or
-    False if the video has no sound."""
+    """Save `duration` clip seconds of a video's sound, from `start`, as out (film.ogg) and the
+    low versions beside it. Returns True, or False if the video has no sound."""
     if not os.path.exists(source):
         raise SoundError(f"{source} not found")
     have = tracks(source)
@@ -101,16 +149,11 @@ def extract(source, out, duration, fps, start=0.0, track=1, quality=4.0, force=F
     if abs(ratio - 1.0) > 1e-7:
         # the clip's clock runs a touch differently: far too little to hear, but it adds up
         af += f",aresample=192000,asetrate={round(192000 / ratio)}"
-    tmp = out + ".tmp"
     code, text = _run(["-v", "error", "-y", *(["-ss", f"{begin:.6f}"] if begin > 0 else []), "-i", source,
-                       "-map", f"0:a:{track - 1}", "-vn", "-sn", "-dn", "-af", af, "-t", f"{duration:.6f}",
-                       *_encode_args(quality, tmp)])
-    if code or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+                       *_outputs(out, quality, "-map", f"0:a:{track - 1}", "-af", af, "-t", f"{duration:.6f}")])
+    if not _finish(out, code == 0):
         raise SoundError(f"ffmpeg couldn't save the sound of {source}: {text.strip()[-400:] or 'no output'}")
-    os.replace(tmp, out)
-    log(f"[sound] {out}: {os.path.getsize(out) / 1024:.1f} KiB, from track {track} of {len(have)} ({have[track - 1]})")
+    log(f"[sound] {out}: {_sizes(out)}, from track {track} of {len(have)} ({have[track - 1]})")
     if len(have) > 1:
         log("[sound] the video has several tracks; sound.py --track N takes another one: "
             + "; ".join(f"{k + 1} = {t}" for k, t in enumerate(have)))
@@ -121,7 +164,7 @@ def extract(source, out, duration, fps, start=0.0, track=1, quality=4.0, force=F
 # finding it
 
 def beside(path):
-    """Where the sound of a .jyvw, a .jyvwlist or a scene folder belongs."""
+    """Where the (regular) sound of a .jyvw, a .jyvwlist or a scene folder belongs."""
     if os.path.isdir(path):
         full = os.path.abspath(path)
         return os.path.join(path, os.path.basename(full) + ".ogg")
@@ -149,14 +192,26 @@ def _write(path, data):
     os.replace(tmp, path)
 
 
+def describe(ogg):
+    """The sound files there are for film.ogg, for a list or manifest: [{file, level, codec,
+    channels, bytes}], the regular one first, then the better low one."""
+    out = []
+    for (level, codec, _, channels), path in zip(KINDS, all_files(ogg)):
+        if os.path.exists(path):
+            out.append(dict(file=os.path.basename(path), level=level, codec=codec, channels=channels,
+                            bytes=os.path.getsize(path)))
+    return out
+
+
 def add_to_list(data, list_path):
     """Name the sound in a .jyvwlist's contents, if there is a file for it."""
     base = os.path.dirname(os.path.abspath(list_path))
     ogg = beside(list_path)
     data.pop("sound", None)
-    if not os.path.exists(ogg):
+    found = describe(ogg)
+    if not found:
         return
-    data["sound"] = os.path.basename(ogg)
+    data["sound"] = found
     scenes = os.path.join(base, "scenes.json")
     if os.path.exists(scenes):
         # a scene that isn't encoded yet leaves a gap in the list but not in the sound
@@ -167,18 +222,22 @@ def add_to_list(data, list_path):
 
 
 def add_to_stream(folder, ogg):
-    """Copy a sound file into a stream folder and name it in the manifest."""
+    """Copy film.ogg and its low versions into a stream folder and name them in the manifest."""
     path = os.path.join(folder, "manifest.json")
     man = _read(path)
-    with open(ogg, "rb") as fh:
-        raw = fh.read()
-    name = "sound.ogg"
-    if man.get("encoding") == "base64":
-        name, raw = name + ".txt", base64.b64encode(raw)
-    if os.path.abspath(ogg) != os.path.abspath(os.path.join(folder, name)):
-        with open(os.path.join(folder, name), "wb") as fh:
-            fh.write(raw)
-    man["sound"] = name
+    man["sound"] = describe(ogg)
+    for e in man["sound"]:
+        source = os.path.join(os.path.dirname(ogg), e["file"])
+        with open(source, "rb") as fh:
+            raw = fh.read()
+        e["file"] = "sound" + next(end for level, codec, end, _ in KINDS if (level, codec) == (e["level"], e["codec"]))
+        if man.get("encoding") == "base64":
+            e["file"] += ".txt"
+            raw = base64.b64encode(raw)
+        to = os.path.join(folder, e["file"])
+        if os.path.abspath(source) != os.path.abspath(to):
+            with open(to, "wb") as fh:
+                fh.write(raw)
     _write(path, man)
 
 
@@ -189,6 +248,8 @@ def _source_of(path, info):
     """(sound file, where this clip starts in it) for one input of assemble.py, or (None, 0)."""
     if info and info.get("stream"):
         name = _read(os.path.join(path, "manifest.json")).get("sound")
+        if isinstance(name, list):
+            name = next((e["file"] for e in name if e["level"] == "high"), None)
         if name and name.endswith(".ogg") and os.path.exists(os.path.join(path, name)):
             return os.path.join(path, name), 0.0
         return None, 0.0
@@ -220,9 +281,8 @@ def join(entries, table, out, quality=4.0, log=print):
         if len(runs) == 1:
             return out                          # a film joined in its own folder: already right
         raise SoundError(f"{out} is the sound of one of the inputs, so it can't be replaced; choose another output name")
-    tmp = out + ".tmp"
     enc = subprocess.Popen([_ffmpeg(), "-v", "error", "-y", "-f", "s16le", "-ar", str(RATE), "-ac", "2", "-i", "-",
-                            *_encode_args(quality, tmp)], stdin=subprocess.PIPE)
+                            *_outputs(out, quality)], stdin=subprocess.PIPE)
     try:
         for ogg, start, a, b in runs:
             left = (b - a) * 4
@@ -245,8 +305,7 @@ def join(entries, table, out, quality=4.0, log=print):
     finally:
         enc.stdin.close()
         code = enc.wait()
-    if code:
+    if not _finish(out, code == 0):
         raise SoundError(f"ffmpeg couldn't write {out}")
-    os.replace(tmp, out)
-    log(f"[sound] {out}: {os.path.getsize(out) / 1024:.1f} KiB, joined from the clips' own sound")
+    log(f"[sound] {out}: {_sizes(out)}, joined from the clips' own sound")
     return out

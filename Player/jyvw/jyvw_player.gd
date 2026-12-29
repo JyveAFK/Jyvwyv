@@ -4,7 +4,8 @@ extends Control
 ## Rendering runs on the main RenderingDevice; the frame is shown through a Texture2DRD.
 ##
 ## Keys: Space play/pause, Left/Right step a frame (Shift = 1/10 frame), Up/Down speed x2 / /2
-##       (Shift = 5% steps), V sound on/off, Ctrl+Up/Down volume, R reverse, 1-6 render width presets (0 = match window), F nearest/linear filter,
+##       (Shift = 5% steps), V sound on/off (Shift = high / low quality),
+##       Ctrl+Up/Down volume, R reverse, 1-6 render width presets (0 = match window), F nearest/linear filter,
 ##       H toggle HUD, Home restart, mouse wheel scrubs. Drop a .jyvw file on the window to open it,
 ##       or a folder to play its files in order (an encode.py scene folder, a stream.py folder or
 ##       any folder of .jyvw files); PageUp / PageDown jump between its files.
@@ -42,6 +43,7 @@ extends Control
 
 @export_group("Sound")
 @export var sound_on := true                     ## play the .ogg that belongs to the clip or film (V toggles)
+@export var sound_low := false                   ## play the small mono version (Shift+V toggles)
 @export_range(0.0, 1.0, 0.05) var sound_volume := 1.0
 @export var sound_min_speed := 0.8               ## the sound follows the speed between these two ...
 @export var sound_max_speed := 1.2               ## ... and is silent outside them
@@ -193,6 +195,7 @@ func _ready() -> void:
 	if color_correction:
 		_set_lut(JyvwLut.from_texture(color_correction), color_correction.resource_path.get_file())
 	_apply_filter()
+	_sound.low = sound_low
 	set_sharpen(sharpen)
 	get_window().files_dropped.connect(_on_files_dropped)
 	if RenderingServer.get_rendering_device() == null:
@@ -628,6 +631,7 @@ func _process(delta: float) -> void:
 		return
 	if playing and duration() > 0.0 and not _waiting:
 		_sound.on = sound_on
+		_sound.low = sound_low
 		_sound.volume = sound_volume
 		_sound.min_speed = sound_min_speed
 		_sound.max_speed = sound_max_speed
@@ -947,9 +951,10 @@ func _update_hud() -> void:
 			lines.append("colours of the low versions: %s   (there are: %s)   / next" % [colour_name(level_colour),
 				", ".join(_colours.map(colour_name))])
 	if _sound.is_ready():
-		lines.append("sound: %s   %s   V on/off  Ctrl+Up/Down volume" % [_sound.path.get_file(),
+		lines.append("sound: %s   %s   V on/off%s  Ctrl+Up/Down volume" % [_sound.path.get_file(),
 			"off" if not sound_on else "%d%%" % roundi(sound_volume * 100.0) if _sound.in_range(speed)
-			else "silent below %sx and above %sx" % [snappedf(sound_min_speed, 0.01), snappedf(sound_max_speed, 0.01)]])
+			else "silent below %sx and above %sx" % [snappedf(sound_min_speed, 0.01), snappedf(sound_max_speed, 0.01)],
+			"  Shift+V high/low" if _sound.has_both() else ""])
 	elif not _sound.error.is_empty():
 		_flash_message("Sound: " + _sound.error)
 		_sound.error = ""
@@ -1012,7 +1017,13 @@ func _unhandled_input(event: InputEvent) -> void:
 				else:
 					speed *= 2.0 if intDir > 0 else 0.5
 			KEY_V:
-				if not event.ctrl_pressed:
+				if fine:
+					if _sound.has_both():
+						sound_low = not sound_low
+						_flash_message("Sound: low, mono" if sound_low else "Sound: high, stereo")
+					else:
+						_flash_message("No second version of the sound here (Encode/sound.py makes it)")
+				elif not event.ctrl_pressed:
 					sound_on = not sound_on
 					_flash_message("Sound on" if sound_on else "Sound off")
 			KEY_R:
@@ -1154,5 +1165,5 @@ func _on_files_dropped(files: PackedStringArray) -> void:
 			return
 	for f in files:
 		if f.get_extension().to_lower() == "ogg" and file != null:      # sound for what is playing
-			_sound.open(f)
+			_sound.open({"high": f})
 			return
