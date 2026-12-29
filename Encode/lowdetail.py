@@ -35,6 +35,7 @@ from jyvenc import io as SIO
 from jyvenc import lowdetail as LD
 from jyvenc import model as M
 from jyvenc import render as R
+from jyvenc import sound as SND
 from encode import fmt_time, log
 
 LIST_FORMAT = "jyvw-list"
@@ -111,9 +112,11 @@ def write_list(path, files, known):
         e["levels"] = sorted((v for v in e["levels"] if os.path.exists(os.path.join(base, v["file"]))),
                              key=lambda v: (-v["level"], ("32", *COLOURS).index(v.get("colour", "mixed"))))
         entries.append(e)
+    data = dict(format=LIST_FORMAT, version=1, files=entries)
+    SND.add_to_list(data, path)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(dict(format=LIST_FORMAT, version=1, files=entries), fh, indent=1)
+        json.dump(data, fh, indent=1)
     os.replace(tmp, path)
 
 

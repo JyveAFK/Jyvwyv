@@ -1112,7 +1112,8 @@ static func _logit(c: float) -> float:
 # --- folders ------------------------------------------------------------------
 
 ## The files a folder or .jyvwlist plays, in order: [{path, label, versions (see
-## versions_in), start (stream parts only)}],
+## versions_in), start (stream parts only), sound_start (where it starts in the film's sound,
+## when known)}],
 ## plus "stream" (a stream folder: parts keep their manifest start times) and
 ## "duration" (stream folders), or "error".
 static func folder_entries(dir: String) -> Dictionary:
@@ -1148,7 +1149,8 @@ static func folder_entries(dir: String) -> Dictionary:
 			if versions.is_empty():
 				missing.append(int(sc.index))
 				continue
-			out.append({"path": dir.path_join(f), "label": "scene %d" % int(sc.index), "versions": versions})
+			out.append({"path": dir.path_join(f), "label": "scene %d" % int(sc.index), "versions": versions,
+				"sound_start": float(sc.start)})
 		if not missing.is_empty():
 			print("[jyvw]   %d scene(s) not encoded yet, skipped: %s" % [missing.size(), str(missing)])
 		return {"entries": out, "stream": false}
@@ -1181,6 +1183,8 @@ static func _list_entries(path: String) -> Dictionary:
 			print("[jyvw]   %s is listed but not there, skipped" % e.file)
 			continue
 		out.append({"path": dir.path_join(e.file), "label": str(e.file).get_file(), "versions": versions})
+		if e.has("sound_start"):
+			out.back()["sound_start"] = float(e.sound_start)
 	return {"entries": out, "stream": false}
 
 

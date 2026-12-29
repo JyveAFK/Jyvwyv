@@ -179,8 +179,8 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
         </div>
         <div class="file-row">
           <label class="file-btn" for="file">Open .jyvw…</label>
-          <input type="file" id="file" accept=".jyvw,.jyvwlist" multiple>
-          <small>or drop a file on the video</small>
+          <input type="file" id="file" accept=".jyvw,.jyvwlist,.ogg" multiple>
+          <small>or drop it on the video, with its .ogg for sound</small>
         </div>
         <div class="file-row">
           <label class="file-btn" for="folder">Open stream folder…</label>
@@ -218,6 +218,14 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
           <button id="speed-reset" title="Normal speed">1×</button>
         </div>
         <div class="ticks"><span>0.05×</span><span>1×</span><span>4×</span></div>
+      </div>
+
+      <div class="group" id="sound-group" hidden>
+        <div class="label"><label for="volume">Sound</label><output id="sound-out"></output></div>
+        <div class="slider-row">
+          <input type="range" id="volume" min="0" max="100" step="1" value="100">
+          <button id="mute" title="Sound on / off (M)" aria-pressed="false">Mute</button>
+        </div>
       </div>
 
       <div class="group">
@@ -983,7 +991,7 @@ function listMedia(list, source, name) {
   const parts = list.files.map((f, i) => {
     const variant = (level, e) => ({ level, colour: level < FULL ? e.colour || "mixed" : "", file: e.file, bytes: e.bytes, state: "idle", gpu: null, used: 0, got: 0, t0: 0, abort: null });
     const variants = [variant(FULL, f), ...(f.levels || []).map((e) => variant(e.level, e))].sort((a, b) => a.level - b.level);
-    const p = { i, start, length: f.length, variants };
+    const p = { i, start, length: f.length, variants, soundStart: f.sound_start ?? start };
     start += f.length;
     return p;
   });
@@ -1057,6 +1065,7 @@ function listMedia(list, source, name) {
     bytes: list.files.reduce((a, f) => a + f.bytes, 0),
     levels: [...new Set(parts.flatMap((p) => p.variants.map((v) => v.level)))].sort((a, b) => b - a),
     colours: COLOURS.filter((c) => parts.some((p) => p.variants.some((v) => v.colour === c))),
+    soundAt(t) { const p = partAt(t); return p.soundStart + t - p.start; },
     sizeAt: (level) => parts.reduce((a, p) => a + (setOf(p).find((v) => v.level >= level) || setOf(p).at(-1)).bytes, 0),
     get downloaded() { return downloaded; },
     get rate() { return rate; },
@@ -1174,6 +1183,10 @@ function urlSource(manifestUrl) {
       const all = new Blob(chunks);
       return text ? all.text() : all.arrayBuffer();
     },
+    async soundUrl(file) {
+      if (file.endsWith(".txt")) return URL.createObjectURL(new Blob([b64ToBuffer(await this.get(file))], { type: "audio/ogg" }));
+      return new URL(file.split("/").map(encodeURIComponent).join("/"), base).href;
+    },
   };
 }
 function filesSource(files) {
@@ -1184,8 +1197,123 @@ function filesSource(files) {
       if (!f) throw new Error("not among the chosen files");
       return file.endsWith(".txt") ? await f.text() : await f.arrayBuffer();
     },
+    async soundUrl(file) {
+      const f = byName.get(file.split("/").pop());
+      if (!f) throw new Error("not among the chosen files");
+      return URL.createObjectURL(file.endsWith(".txt") ? new Blob([b64ToBuffer(await f.text())], { type: "audio/ogg" }) : f);
+    },
   };
 }
+
+// ---------------------------------------------------------------- sound
+// One .ogg for the whole clip or film, in the clip's own time (Encode/jyvenc/sound.py). The
+// picture follows the sound: advance() says how far to move on, a touch more or less than the
+// clock says when the two drift apart. The sound itself only jumps when the position does.
+// Outside SOUND_SPEED it is silent, as speech and music stop making sense there.
+const SOUND_SPEED = [0.8, 1.2];
+const sound = {
+  el: null, url: "", ready: false, synced: false, blocked: false, shift: 0, waiting: 0, settle: 0, retryAt: 0,
+  close() {
+    if (this.el) { this.el.pause(); this.el.removeAttribute("src"); this.el.load(); }
+    if (this.url.startsWith("blob:")) URL.revokeObjectURL(this.url);
+    Object.assign(this, { el: null, url: "", ready: false, synced: false, waiting: 0, settle: 0, retryAt: 0 });
+    this.show();
+  },
+  // guess: the file may well not be there, so say nothing if it isn't
+  open(url, guess = false) {
+    this.close();
+    const el = this.el = new Audio();
+    this.url = url;
+    el.preload = "auto";
+    el.preservesPitch = true;
+    el.volume = $("volume").value / 100;
+    el.muted = $("mute").getAttribute("aria-pressed") === "true";
+    const failed = async () => {
+      if (this.el !== el) return;
+      const canPlay = !!el.canPlayType('audio/ogg; codecs="vorbis"');
+      this.close();
+      if (guess && (canPlay || !(await fetch(url, { method: "HEAD" }).catch(() => null))?.ok)) return;
+      setStatus(canPlay ? "The sound didn't load, so this plays without it."
+        : "This browser can't play Ogg sound, so this plays without it (Safari can from version 18.4).", true);
+    };
+    el.addEventListener("error", failed);
+    el.addEventListener("loadedmetadata", async () => {
+      if (this.el !== el) return;
+      const end = el.seekable.length ? el.seekable.end(el.seekable.length - 1) : 0;
+      if (!url.startsWith("blob:") && (!isFinite(el.duration) || end < el.duration - 1)) {
+        // the server only sends whole files, and then jumping doesn't work: fetch it first
+        try {
+          const r = await fetch(url);
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const blob = await r.blob();
+          if (this.el === el) this.open(URL.createObjectURL(blob));
+        } catch (e) { failed(); }
+        return;
+      }
+      this.ready = true;
+      this.show();
+    });
+    el.src = url;
+  },
+  inRange: () => speed >= SOUND_SPEED[0] - 1e-3 && speed <= SOUND_SPEED[1] + 1e-3,
+  at(t) { const st = sliceTimeOf(media.h, t); return media.soundAt ? media.soundAt(st) : st; },
+  jumped() { this.synced = false; },
+  pause() { if (this.el && !this.el.paused) this.el.pause(); },
+  play() {
+    const el = this.el;
+    el.play().catch((e) => {
+      if (this.el === el && e.name === "NotAllowedError") { this.blocked = true; this.show(); }
+    });
+  },
+  // browsers allow sound only after a click or a key: called from those
+  unblock() {
+    if (!this.blocked) return;
+    this.blocked = false; this.synced = false;
+    if (this.ready) this.play();
+    this.show();
+  },
+  // seconds to move the picture on after dt seconds
+  advance(dt, now) {
+    const el = this.el, step = dt * speed;
+    if (!this.ready || this.blocked) return step;
+    const at = this.at(time);
+    if (!this.inRange() || at >= el.duration - 0.05 || now < this.retryAt) {
+      this.pause(); this.synced = false;
+      return step;
+    }
+    const shift = at - sliceTimeOf(media.h, time) + Math.floor(media.h.loop ? time / media.h.duration : 0) * 1e6;
+    if (Math.abs(shift - this.shift) > 0.02) this.synced = false;       // over a gap, or round a loop
+    this.shift = shift;
+    el.playbackRate = speed;
+    if (!this.synced) {
+      this.synced = true; this.settle = 0;
+      if (Math.abs(el.currentTime - at) > 0.03 || el.ended) el.currentTime = at;
+    }
+    if (el.paused && !el.ended) { this.play(); this.settle = 0; }
+    if (el.seeking || el.readyState < 3) {
+      // the picture waits for the sound, but not for ever
+      this.waiting ||= now; this.settle = 0;
+      if (now - this.waiting < 5000) return 0;
+      this.waiting = 0; this.retryAt = now + 10000;
+      return step;
+    }
+    this.waiting = 0;
+    this.settle ||= now + 150;                      // its clock needs a moment to get going
+    if (now < this.settle && !el.ended) return step;
+    const off = el.currentTime - at;
+    if (Math.abs(off) > 0.25) return step + off;    // the page was in the background: catch up
+    return step + Math.min(Math.max(off * Math.min(1, 4 * dt), -0.5 * step), 0.5 * step);
+  },
+  show() {
+    $("sound-group").hidden = !this.ready;
+    $("sound-out").textContent = this.blocked ? "click anywhere to turn it on"
+      : $("mute").getAttribute("aria-pressed") === "true" ? "muted"
+      : !this.inRange() ? `silent below ${SOUND_SPEED[0]}× and above ${SOUND_SPEED[1]}×` : `${$("volume").value}%`;
+  },
+};
+
+// the sound that goes with a file name: clip.jyvw and clip_low25_4bit.jyvw have clip.ogg
+const soundName = (file) => file.replace(/(_low\d+(_(\d+bit|mixed))?)?\.(jyvw|jyvwlist)(\.txt)?$/, "") + ".ogg";
 
 // ---------------------------------------------------------------- UI state
 const $ = (id) => document.getElementById(id);
@@ -1318,6 +1446,7 @@ function setMedia(m) {
   if (media) media.dispose();
   media = m;
   time = 0;
+  sound.close();
   const still = m.h.duration <= 0;
   $("scrub").disabled = still; $("play").disabled = still;
   fillLevels(); fillInfo(); layout(); updateTime(0);
@@ -1340,20 +1469,34 @@ async function loadUrl(url, name) {
     if (!r.ok) throw new Error(`Couldn't load ${name} (HTTP ${r.status}).`);
     const buf = url.endsWith(".txt") ? b64ToBuffer(await r.text()) : await r.arrayBuffer();
     await loadBuffer(buf, name);
+    const at = new URL(url, location.href);
+    if (/\.jyvw$/.test(at.pathname)) { at.pathname = soundName(at.pathname); sound.open(at.href, true); }
   } catch (e) { fail(e); }
 }
 
-async function openStream(man, source, name) {
+// the sound a stream or list names, or else the .ogg named like the list
+async function openSound(man, source, listName) {
+  const m = media, guess = !man.sound;
+  if (guess && !listName) return;
+  try {
+    const url = await source.soundUrl(man.sound || soundName(listName));
+    if (media === m) sound.open(url, guess); else if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+  } catch (e) { if (!guess) setStatus(`The sound (${man.sound}) didn't load: ${e.message || e}`, true); }
+}
+
+async function openStream(man, source, name, listName = "") {
   if (man.format === "jyvw-list") {
     const m = listMedia(man, source, name);
     setMedia(m);
     setOverlay("Buffering…");
     setStatus(`${name}: ${m.parts.length} file${m.parts.length > 1 ? "s" : ""}, versions: ${m.levels.map(levelName).join(", ")}`);
+    openSound(man, source, listName);
     return;
   }
   setMedia(streamMedia(man, source, name));
   setOverlay("Buffering…");
   setStatus(`${name}: streaming ${man.parts.length} parts (${kb(man.bytes)} in all); playback starts once the first part arrives`);
+  openSound(man, source, "");
 }
 
 async function loadStreamUrl(url, name) {
@@ -1363,7 +1506,7 @@ async function loadStreamUrl(url, name) {
     try { r = await fetch(url); }
     catch (e) { throw new Error("Couldn't fetch the manifest. The server may not allow requests from this page (cross-origin), or the address is wrong."); }
     if (!r.ok) throw new Error(`Couldn't load the manifest (HTTP ${r.status}).`);
-    await openStream(await r.json(), urlSource(url), name || url);
+    await openStream(await r.json(), urlSource(url), name || url, decodeURIComponent(new URL(url, location.href).pathname.split("/").pop()));
   } catch (e) { fail(e); }
 }
 
@@ -1373,7 +1516,7 @@ async function loadStreamFolder(files) {
     const mf = list.find((f) => f.name === "manifest.json") || list.find((f) => f.name.endsWith(".jyvwlist"));
     if (!mf) throw new Error("That has no manifest.json (python stream.py film.jyvw film_stream/) or .jyvwlist (python lowdetail.py film.jyvw).");
     const man = JSON.parse(await mf.text());
-    await openStream(man, filesSource(list), (mf.webkitRelativePath || "").split("/")[0] || mf.name);
+    await openStream(man, filesSource(list), (mf.webkitRelativePath || "").split("/")[0] || mf.name, mf.name);
     const own = $("own-option");
     own.hidden = false; own.textContent = `Your stream: ${man.title || mf.name}`; own.value = "";
     $("clip").value = "";
@@ -1382,11 +1525,18 @@ async function loadStreamFolder(files) {
 
 // a .jyvw, or a .jyvwlist together with the files it lists
 async function loadFiles(files) {
-  const list = Array.from(files), file = list.find((f) => !f.name.endsWith(".jyvwlist"));
+  const list = Array.from(files), ogg = list.find((f) => /\.ogg$/i.test(f.name));
+  const file = list.find((f) => f !== ogg && !f.name.endsWith(".jyvwlist"));
+  if (ogg && list.length === 1) {                  // sound for what is playing
+    if (media && span() > 0) { sound.open(URL.createObjectURL(ogg)); setStatus(`Sound: ${ogg.name}`); }
+    else fail(new Error("Open the video first, then its sound."));
+    return;
+  }
   if (list.length > 1 && list.some((f) => f.name.endsWith(".jyvwlist"))) return loadStreamFolder(list);
   if (!file) { if (list.length) fail(new Error("Choose the .jyvwlist together with the .jyvw files it lists, or open the whole folder.")); return; }
   try {
     await loadBuffer(await file.arrayBuffer(), file.name);
+    if (ogg) sound.open(URL.createObjectURL(ogg));
     const own = $("own-option");
     own.hidden = false; own.textContent = `Your file: ${file.name}`; own.value = "";
     $("clip").value = "";
@@ -1432,19 +1582,34 @@ stage.addEventListener("drop", (e) => {
 });
 $("play").addEventListener("click", () => setPlaying(!playing));
 document.addEventListener("keydown", (e) => {
+  if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.target instanceof HTMLInputElement && e.target.type === "text") && !(e.target instanceof HTMLSelectElement)) $("mute").click();
   if (e.code === "Space" && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLSelectElement)) {
     e.preventDefault(); if (media && span() > 0) setPlaying(!playing);
   }
 });
+for (const kind of ["pointerup", "keydown"]) document.addEventListener(kind, () => sound.unblock(), true);
+$("volume").addEventListener("input", (e) => {
+  if (sound.el) sound.el.volume = e.target.value / 100;
+  if ($("mute").getAttribute("aria-pressed") === "true") $("mute").click(); else sound.show();
+});
+$("mute").addEventListener("click", () => {
+  const off = $("mute").getAttribute("aria-pressed") !== "true";
+  $("mute").setAttribute("aria-pressed", String(off));
+  $("mute").textContent = off ? "Unmute" : "Mute";
+  if (sound.el) sound.el.muted = off;
+  sound.show();
+});
 $("scrub").addEventListener("input", (e) => {
+  sound.jumped();
   scrubbing = true; time = span() * e.target.value / 1000; dirty = true; updateTime(time);
 });
 $("scrub").addEventListener("change", () => { scrubbing = false; });
 $("speed").addEventListener("input", (e) => {
   speed = logMap(+e.target.value, ...SPEED);
   $("speed-out").textContent = `${speed.toFixed(2)}×`;
+  sound.show();
 });
-$("speed-reset").addEventListener("click", () => { $("speed").value = logInv(1, ...SPEED); speed = 1; $("speed-out").textContent = "1.00×"; });
+$("speed-reset").addEventListener("click", () => { $("speed").value = logInv(1, ...SPEED); speed = 1; $("speed-out").textContent = "1.00×"; sound.show(); });
 function setScale(s) {
   // keep the point at the middle of the view in the middle while zooming
   const fx = (stage.scrollLeft + stage.clientWidth / 2) / Math.max(stage.scrollWidth, 1);
@@ -1481,6 +1646,7 @@ function frame(now) {
   const dt = Math.min(0.1, (now - lastNow) / 1000);
   lastNow = now;
   if (media) {
+    let going = false;
     media.tick(time);
     const list = media.active(time);
     if (!list) {
@@ -1489,10 +1655,11 @@ function frame(now) {
     } else {
       if (buffering) { buffering = false; setOverlay(""); dirty = true; }
       if (playing && !scrubbing && span() > 0) {
-        time += dt * speed;
+        time += sound.advance(dt, now);
+        going = true;
         if (!media.h.loop) {
           const end = span() - 0.5 / Math.max(media.h.fps, 1e-6);
-          if (time > end) time = 0;          // non-looping clips restart from the top
+          if (time > end) { time = 0; sound.jumped(); }          // non-looping clips restart from the top
         }
         dirty = true;
       }
@@ -1503,6 +1670,7 @@ function frame(now) {
         dirty = false;
       }
     }
+    if (!going) sound.pause();
     if (dt > 0) fpsAvg = fpsAvg ? fpsAvg * 0.95 + 0.05 / dt : 1 / dt;
     const f = $("fps"); if (f && Math.round(now / 250) % 2 === 0) f.textContent = `${fpsAvg.toFixed(0)} fps`;
   }

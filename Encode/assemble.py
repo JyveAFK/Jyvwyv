@@ -23,6 +23,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from jyvenc import assemble as A
+from jyvenc import sound as SND
 
 
 def log(msg):
@@ -81,6 +82,10 @@ def main():
         A.print_table(s, log)
         log(f"[assemble] wrote {a.output}: {s['blobs']} blobs, {s['duration']:.2f}s"
             f"{' (loops)' if s['loop'] else ''}, {s['size'] / 1024:.1f} KiB, in {time.time() - t0:.1f}s")
+        try:
+            SND.join(entries, s["table"], SND.beside(a.output), log=log)
+        except SND.SoundError as e:
+            log(f"[sound] no sound file written: {e}")
     except A.AssembleError as e:
         log(f"[error] {e}")
         sys.exit(1)

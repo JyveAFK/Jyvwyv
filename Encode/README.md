@@ -17,9 +17,10 @@ shrink.py   .jyvw  ->  smaller .jyvw                             (no source vide
 lowdetail.py .jyvw or scene folder  ->  low-detail versions beside it (no source video needed)
 play.py     .jyvw  ->  mp4 / png / frame folder                  (reference player, any res/fps/speed)
 assemble.py scene files  ->  one .jyvw                            (joins scenes end to end)
+sound.py    video + .jyvw or scene folder  ->  .ogg beside it     (adds sound to finished files)
 stream.py   .jyvw  ->  short parts + manifest.json               (for streaming to the web player)
 jyvenc/     model.py (blob maths), render.py (renderer), io.py (frame loading + file format),
-            prep.py, light.py, analyze.py, assemble.py, stream.py, rounding.py,
+            prep.py, light.py, analyze.py, assemble.py, stream.py, sound.py, rounding.py,
             colour_bits.py, lowdetail.py (see ../CODEMAP.md)
 tools/      eval_jyvw.py      quality per second vs the source, incl. dark areas
             check_gpu.py / compare_devices.py   renderer and GPU-vs-CPU checks
@@ -422,6 +423,7 @@ film/
   scenes/scene_001_0.00-4.20s.jyvw  one playable file per scene (times start at 0.0)
   scenes/scene_002_4.20-9.85s.jyvw ...
   previews/scene_001.png ...        target | render for each scene, plus final.png
+  film.ogg                          the sound, for the whole film
   scenes.json                       cut points, settings, size and quality per scene
   run.txt                           the log (each run is added to the end)
 ```
@@ -471,6 +473,34 @@ widths and frame rates may differ, but they must share the **aspect ratio**
 their original order gives exactly the same file as encoding the whole video
 in one go. Looping clips are unrolled exactly, so they play one pass just as
 they looped; list one twice for two passes. Still images can't be assembled.
+
+### Sound
+
+`encode.py` saves the video's sound as one Ogg Vorbis file beside the output: `clip.ogg` for
+`clip.jyvw`, `film/film.ogg` for a scene folder. Both players find it by its name. `--no-sound`
+leaves it out.
+
+For files you already have, `sound.py` adds it without encoding the picture again:
+
+```
+python sound.py film/                          # a scene folder knows its video
+python sound.py film/ D:/video/film.mkv        # the video has moved since
+python sound.py film/ --tracks                 # list the video's sound tracks
+python sound.py film/ --track 2                # take the second one
+python sound.py clip.jyvw clip.mp4             # a single file (add --start if it was encoded with it)
+python sound.py film_stream/ film.mp4          # a stream folder
+```
+
+- One file covers the whole film, so sound runs on across cuts, and changing versions doesn't
+  touch it. It keeps the source's timing: scenes that aren't encoded yet are skipped in both.
+- It is stereo at about 128 kbit/s (`--quality`), roughly 60 MB an hour.
+- `lowdetail.py` names it in the `.jyvwlist` (`"sound"`), and `stream.py` copies it into the
+  stream folder and names it in `manifest.json`. That is where the web player looks.
+- `assemble.py` joins the clips' sound in the same order, with silence for clips that have none.
+- Low-detail versions of a file use the original's sound.
+- An `.ogg` that these tools didn't make is never replaced, unless you use `sound.py --force`.
+
+A video with a variable frame rate can drift, because the encoder gives every frame the same length.
 
 ### Streaming to the web
 
@@ -1170,11 +1200,6 @@ Suggestions discussed but not built yet, kept here as a reminder.
   players to let near blobs win over far ones where layers overlap (today a
   pixel is a plain weighted average). Small camera moves only: nothing is stored
   behind foreground objects. Untested on real footage.
-- **Audio.** One compressed audio file next to the video or stream (Opus at
-  32 kbit/s mono for the web, Ogg Vorbis for Godot), with the player timing the
-  video from the audio clock: `stream.py --audio`, `encode.py --audio`,
-  optionally audio inside the `.jyvw`, and `assemble.py` keeping the audio in
-  step when scenes are reordered.
 - **Overlay blobs for detailed flashes and fireballs**, if the light track
   (`--flash`) and `--transients` aren't enough on real footage.
 - **Better first motion guesses** from a learned optical-flow model (RAFT)

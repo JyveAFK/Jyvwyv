@@ -3,8 +3,8 @@ extends Control
 ## Plays an .jyvw file at any resolution, frame rate and speed.
 ## Rendering runs on the main RenderingDevice; the frame is shown through a Texture2DRD.
 ##
-## Keys: Space play/pause, Left/Right step a frame (Shift = 1/10 frame), Up/Down speed x2 / /2,
-##       R reverse, 1-6 render width presets (0 = match window), F nearest/linear filter,
+## Keys: Space play/pause, Left/Right step a frame (Shift = 1/10 frame), Up/Down speed x2 / /2
+##       (Shift = 5% steps), V sound on/off, Ctrl+Up/Down volume, R reverse, 1-6 render width presets (0 = match window), F nearest/linear filter,
 ##       H toggle HUD, Home restart, mouse wheel scrubs. Drop a .jyvw file on the window to open it,
 ##       or a folder to play its files in order (an encode.py scene folder, a stream.py folder or
 ##       any folder of .jyvw files); PageUp / PageDown jump between its files.
@@ -39,6 +39,12 @@ extends Control
 @export_range(1, 100) var level := 100           ## version to play: 100 = the original, 25 = its _low25 version
 @export_enum("mixed", "4", "8", "16", "32") var level_colour := "mixed"   ## colour setting of the low-detail version to play
 @export var auto_level := false                  ## pick the version by how well playback keeps up
+
+@export_group("Sound")
+@export var sound_on := true                     ## play the .ogg that belongs to the clip or film (V toggles)
+@export_range(0.0, 1.0, 0.05) var sound_volume := 1.0
+@export var sound_min_speed := 0.8               ## the sound follows the speed between these two ...
+@export var sound_max_speed := 1.2               ## ... and is silent outside them
 
 @export_group("Picture")
 ## Picture adjustments, the same maths as WorldEnvironment's adjustment_* settings.
@@ -102,6 +108,9 @@ var _fltAutoWait := 0.0                          ## seconds before Auto looks ag
 var _vc2AutoSize := Vector2i.ZERO                ## render size _dicTooSlow was found at
 var _opening: JyvwFilm                           ## a folder just opened, until its first scene is loaded
 var _old_films: Array[JyvwFilm] = []             ## closed ones whose threads are still finishing
+var _sound := JyvwSound.new()
+var _strSoundFor := ""                           ## what was opened, for finding its sound
+var _fltSoundStart := 0.0                        ## where a single file starts in it
 var scene_shown := 0                             ## the scene of the film on screen
 var _waiting := false                            ## the clock stands still until a scene has loaded
 var _slice := 0.0                                ## the moment of `file` on screen
@@ -166,6 +175,7 @@ func _ready() -> void:
 	_sharpen_mat.shader = sh
 	_view.material = _sharpen_mat
 	add_child(_view)
+	add_child(_sound)
 	_hud = Label.new()
 	_hud.position = Vector2(12, 8)
 	_hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -206,10 +216,13 @@ func open(path: String) -> void:
 	var versions := {}
 	var clips: Array = []          # the versions of every file
 	var entries: Array = []        # the files, when they play scene by scene
+	_strSoundFor = path
+	_fltSoundStart = 0.0
 	if DirAccess.dir_exists_absolute(path) or path.get_extension().to_lower() == "jyvwlist":
 		var fe := JyvwFile.folder_entries(path)
 		if path.get_extension().to_lower() == "jyvwlist" and fe.get("entries", []).size() == 1:
 			versions = fe.entries[0].versions        # one clip: open it as a file, so it can loop
+			_fltSoundStart = fe.entries[0].get("sound_start", 0.0)
 			path = fe.entries[0].path
 			clips = [versions]
 		else:
@@ -381,6 +394,14 @@ func segment_now() -> int:
 ## Length of what is playing: the film's, or the file's.
 func duration() -> float:
 	return film.duration if film != null else file.duration
+
+
+## The present moment in the sound file, which has every scene, also those not encoded yet.
+func _sound_time() -> float:
+	if film == null:
+		return _fltSoundStart + time
+	var sc: Dictionary = film.scenes[film.scene_at(film.clamp_time(time))]
+	return sc.sound_start + time - sc.start
 
 
 ## Load version `level` of what is open in the background, then show it. keep: stay at the
@@ -563,6 +584,7 @@ func _install(f: JyvwFile, path: String, keep := false) -> void:
 		time = 0.0
 		zoom = 1.0
 		view_centre = Vector2(0.5, f.aspect * 0.5)
+		_sound.open(JyvwSound.find(_strSoundFor))
 	_bits_text = f.bits_text()
 	_debug.set_file(file, film)
 	renderer = JyvwRenderer.new(RenderingServer.get_rendering_device())
@@ -605,13 +627,21 @@ func _process(delta: float) -> void:
 			_hud.text = _loading
 		return
 	if playing and duration() > 0.0 and not _waiting:
-		time += delta * speed
+		_sound.on = sound_on
+		_sound.volume = sound_volume
+		_sound.min_speed = sound_min_speed
+		_sound.max_speed = sound_max_speed
+		time += _sound.advance(delta, speed, time, _sound_time())
 		if loop:
+			if time < 0.0 or time >= duration():
+				_sound.jumped()
 			time = fposmod(time, duration())
 		else:
 			time = clampf(time, 0.0, duration())
 			if time == 0.0 or time == duration():
 				playing = false
+	else:
+		_sound.pause()
 	if film != null:
 		_update_film()
 	else:
@@ -916,6 +946,13 @@ func _update_hud() -> void:
 		if _colours.size() > 1:
 			lines.append("colours of the low versions: %s   (there are: %s)   / next" % [colour_name(level_colour),
 				", ".join(_colours.map(colour_name))])
+	if _sound.is_ready():
+		lines.append("sound: %s   %s   V on/off  Ctrl+Up/Down volume" % [_sound.path.get_file(),
+			"off" if not sound_on else "%d%%" % roundi(sound_volume * 100.0) if _sound.in_range(speed)
+			else "silent below %sx and above %sx" % [snappedf(sound_min_speed, 0.01), snappedf(sound_max_speed, 0.01)]])
+	elif not _sound.error.is_empty():
+		_flash_message("Sound: " + _sound.error)
+		_sound.error = ""
 	if file.grey or not file.matte.is_empty():
 		lines.append(("greyscale" if file.grey else "") + ("   " if file.grey and not file.matte.is_empty() else "")
 			+ ("bars: picture %dx%d in a %dx%d frame" % [file.src_width, file.src_height,
@@ -935,7 +972,7 @@ func _update_hud() -> void:
 				_flash_message(problem)
 	if _message_time > 0.0:
 		lines.append(_message)
-	lines.append("Space play  <-/-> step (Shift fine)  Up/Down speed  R reverse  L loop  1-6/0 res  F filter  [ ] sharpen  C picture  H hud  wheel scrub  Ctrl+wheel or +/- zoom, middle/right-drag pan, Z reset  D debug  P panel")
+	lines.append("Space play  <-/-> step (Shift fine)  Up/Down speed (Shift 5%)  R reverse  L loop  1-6/0 res  F filter  [ ] sharpen  C picture  H hud  wheel scrub  Ctrl+wheel or +/- zoom, middle/right-drag pan, Z reset  D debug  P panel")
 	_hud.text = "\n".join(lines)
 
 
@@ -965,10 +1002,19 @@ func _unhandled_input(event: InputEvent) -> void:
 				_seek(time + frame_dt * (0.1 if fine else 1.0))
 			KEY_LEFT:
 				_seek(time - frame_dt * (0.1 if fine else 1.0))
-			KEY_UP:
-				speed *= 2.0
-			KEY_DOWN:
-				speed *= 0.5
+			KEY_UP, KEY_DOWN:
+				var intDir := 1 if event.keycode == KEY_UP else -1
+				if event.ctrl_pressed:
+					sound_volume = clampf(snappedf(sound_volume + 0.1 * intDir, 0.1), 0.0, 1.0)
+					_flash_message("Volume: %d%%" % roundi(sound_volume * 100.0))
+				elif fine:
+					speed = maxf(snappedf(absf(speed) + 0.05 * intDir, 0.05), 0.05) * (-1.0 if speed < 0.0 else 1.0)
+				else:
+					speed *= 2.0 if intDir > 0 else 0.5
+			KEY_V:
+				if not event.ctrl_pressed:
+					sound_on = not sound_on
+					_flash_message("Sound on" if sound_on else "Sound off")
 			KEY_R:
 				speed = -speed
 			KEY_HOME:
@@ -1093,6 +1139,7 @@ func _seek(t: float) -> void:
 	if duration() <= 0.0:
 		return
 	time = fposmod(t, duration()) if loop else clampf(t, 0.0, duration())
+	_sound.jumped()
 
 
 func _apply_filter() -> void:
@@ -1104,4 +1151,8 @@ func _on_files_dropped(files: PackedStringArray) -> void:
 	for f in files:
 		if DirAccess.dir_exists_absolute(f) or f.get_extension().to_lower() in ["jyvw", "stsp", "jyvwlist"]:
 			open(f)
+			return
+	for f in files:
+		if f.get_extension().to_lower() == "ogg" and file != null:      # sound for what is playing
+			_sound.open(f)
 			return

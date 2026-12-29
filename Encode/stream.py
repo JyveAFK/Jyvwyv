@@ -22,6 +22,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from jyvenc import sound as SND
 from jyvenc import stream as S
 
 
@@ -60,6 +61,10 @@ def main():
     master = os.path.getsize(src)
     log(f"[stream] {len(m['parts'])} parts, {m['blobs']} blobs, {m['bytes'] / 1024:.1f} KiB in total "
         f"({100 * (m['bytes'] / master - 1):+.1f}% vs the {master / 1024:.1f} KiB file), in {time.time() - t0:.1f}s")
+    ogg = SND.beside(src)
+    if os.path.exists(ogg):
+        SND.add_to_stream(a.output, ogg)
+        log(f"[stream] with the sound of {ogg} ({os.path.getsize(ogg) / 1024:.1f} KiB)")
     log(f"[stream] wrote {os.path.join(a.output, 'manifest.json')}")
 
 

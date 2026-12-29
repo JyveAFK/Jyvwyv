@@ -19,7 +19,7 @@ folder can also be given on the command line: `godot --path . -- /path/to/clip.j
 |---|---|
 | Space | play / pause |
 | Left / Right | step one source frame (hold Shift for 1/10 frame) |
-| Up / Down | speed x2 / /2 |
+| Up / Down | speed x2 / /2 (Shift: 5% steps) |
 | R | play backwards |
 | 1-6 | render width 160 / 320 / 640 / 1280 / 1920 / 3840 |
 | 0 | render at on-screen size |
@@ -28,6 +28,8 @@ folder can also be given on the command line: `godot --path . -- /path/to/clip.j
 | H | toggle HUD |
 | Home | restart |
 | L | loop on / off (on by default): at the end, start again; a folder goes back to its first file. Off: stops at the end, and Space plays it again from the start |
+| V | sound on / off |
+| Ctrl+Up / Ctrl+Down | volume |
 | Mouse wheel | scrub by 1/4 frame |
 | Ctrl + mouse wheel | zoom in / out at the cursor (up to 32x) |
 | + / - | zoom in / out at the centre |
@@ -77,6 +79,24 @@ Stream folders are still loaded whole and joined first, because their blobs reac
 part into the next. So does the offline renderer with a folder.
 
 A `.jyvwlist` (written by `lowdetail.py`) opens like a folder: its files in the listed order.
+
+## Sound
+
+The player looks for an `.ogg` (Ogg Vorbis) that belongs to what you open:
+
+- `clip.jyvw`, or one of its low-detail versions: `clip.ogg` beside it
+- a folder: the `.ogg` with the folder's name, or else the only one in it
+- a `.jyvwlist` or a stream folder: the file it names (`"sound"`), or for a list `film.ogg` beside `film.jyvwlist`
+
+`encode.py` writes it, and `Encode/sound.py` adds it to films that are already encoded. You can
+also drop an `.ogg` on the window while a clip plays.
+
+The picture follows the sound, so they stay together. From 0.8x to 1.2x the sound follows the
+speed and keeps its pitch. Slower, faster or backwards, it is silent, and it joins in again at the right
+place. **Shift+Up / Shift+Down** change the speed in steps of 5%.
+
+From a script: `sound_on`, `sound_volume`, `sound_min_speed` and `sound_max_speed`.
+The offline renderer writes pictures only. In a folder of separate clips, a clip's own `.ogg` isn't played.
 
 ## Low-detail versions
 
