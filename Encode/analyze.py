@@ -397,7 +397,10 @@ def write_script(a, inp, out, jpath, rows, names, film_wide, base, fps, anim):
               f"{rem} All of them write into {out}/ with the cut points in {jpath}, so they can run in any",
               f"{rem} order, in several terminals at once, or one at a time. Each run reads only its own",
               f"{rem} scene's frames. The last line joins the scenes into one file (the encode that",
-              f"{rem} finishes the last scene also does this by itself).", ""]
+              f"{rem} finishes the last scene also does this by itself).",
+              f"{rem} Stopped part way? Run this file again: --resume skips the scenes already encoded, and the",
+              f"{rem} one that was interrupted starts over. To encode a finished scene again with other settings,",
+              f"{rem} take --resume out of its line.", ""]
     for idx, f0, f1, ss, short, key in rows:
         kind = "animation" if scene_kind(ss, a.kind, anim) == "animation" else "photographic"
         flags = build([(f, v, "") for f, v in key] + film_wide, base)
@@ -409,7 +412,7 @@ def write_script(a, inp, out, jpath, rows, names, film_wide, base, fps, anim):
             lines.append(f"echo [batch] scene {idx} of {len(rows)}")
         else:
             lines.append(f"echo \"[batch] scene {idx} of {len(rows)}\"")
-        lines.append(command(inp, out, flags, f"--scenes {quote(jpath)} --only {idx}", exe=enc))
+        lines.append(command(inp, out, flags, f"--scenes {quote(jpath)} --only {idx} --resume", exe=enc))
         lines.append("")
     name = os.path.basename(os.path.normpath(out))
     lines.append(f"{rem} join the scenes (whichever are finished) into {out}/{name}.jyvw")
@@ -424,6 +427,10 @@ def write_script(a, inp, out, jpath, rows, names, film_wide, base, fps, anim):
     print()
     print(f"Batch file: {a.script} ({len(rows)} scene commands, then assemble)"
           + ("" if win else f"; run it with: sh {a.script}"))
+    print("  if it's interrupted, run it again: finished scenes are skipped (--resume)")
+    if os.path.basename(jpath) != "scenes.json":        # the folder already holds encoded scenes
+        print(f"  note: {out} already has encoded scenes, and the batch file skips those with the same cut "
+              f"points. To encode them again with these settings, use another folder (--out)")
 
 
 FILM_WIDE = ("--motion-boost", "--denoise", "--dark-boost", "--flash")

@@ -259,12 +259,14 @@ to put a file somewhere else. Run it with `film\film.bat`:
 ```
 REM scene 7: 0:42.1, 3.2 s, group B: animation, shake 0.91 px, repeats 50%, moving 4.2%
 echo [batch] scene 7 of 212
-python "C:\jyvenc\encode.py" "D:\video\film.mp4" "D:\video\film" --scenes "D:\video\film\scenes.json" --only 7 --fit-width 320 --holds drop --stabilize ...
+python "C:\jyvenc\encode.py" "D:\video\film.mp4" "D:\video\film" --scenes "D:\video\film\scenes.json" --only 7 --resume --fit-width 320 --holds drop --stabilize ...
 ```
 
 Run the whole file, or split its lines across several terminals (scenes can be
-encoded in any order and at the same time), or rerun single lines with other
-settings. Whichever encode finishes the last scene assembles `film/film.jyvw`;
+encoded in any order and at the same time). If it's interrupted, run the same
+file again: every line has `--resume`, so finished scenes are skipped within
+seconds and the interrupted scene starts over. To encode a finished scene again
+with other settings, take `--resume` out of its line. Whichever encode finishes the last scene assembles `film/film.jyvw`;
 the final line does it too, from whatever is finished.
 
 **Each `--only` run reads just its own scenes.** With the cut points known (from
