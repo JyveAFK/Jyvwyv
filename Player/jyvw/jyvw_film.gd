@@ -150,10 +150,10 @@ func is_ready(k: int) -> bool:
 
 ## The next scene after k in direction dir that can be played (k itself if it's the only one
 ## and the film goes round), or -1.
-func next_scene(k: int, dir: int, wrap: bool) -> int:
+func next_scene(k: int, dir: int, around: bool) -> int:
 	for i in range(1, scenes.size() + 1):
 		var j := k + i * dir
-		if not wrap and (j < 0 or j >= scenes.size()):
+		if not around and (j < 0 or j >= scenes.size()):
 			return -1
 		j = posmod(j, scenes.size())
 		if not is_broken(j):
@@ -162,7 +162,7 @@ func next_scene(k: int, dir: int, wrap: bool) -> int:
 
 
 ## Scenes to have in memory while scene k plays, most urgent first.
-func _window(k: int, speed: float, wrap: bool) -> Array[int]:
+func _window(k: int, speed: float, around: bool) -> Array[int]:
 	var out: Array[int] = [k]
 	var dir := -1 if speed < 0.0 else 1
 	var secs := 0.0
@@ -171,7 +171,7 @@ func _window(k: int, speed: float, wrap: bool) -> Array[int]:
 	while out.size() <= AHEAD_MAX:
 		if out.size() > AHEAD_MIN and secs >= AHEAD_SECS * maxf(1.0, absf(speed)):
 			break
-		j = next_scene(j, dir, wrap)
+		j = next_scene(j, dir, around)
 		if j < 0 or out.has(j):
 			break
 		bytes += scenes[j].count * BLOB_BYTES
@@ -179,7 +179,7 @@ func _window(k: int, speed: float, wrap: bool) -> Array[int]:
 			break
 		out.append(j)
 		secs += scenes[j].length
-	var back := next_scene(k, -dir, wrap)                  # for stepping back over a cut
+	var back := next_scene(k, -dir, around)                # for stepping back over a cut
 	if back >= 0 and not out.has(back):
 		out.append(back)
 	return out
@@ -187,9 +187,9 @@ func _window(k: int, speed: float, wrap: bool) -> Array[int]:
 
 ## Call every frame with the scene to show: starts loading what is missing and lets go of
 ## what isn't needed.
-func update(k: int, speed: float, wrap: bool) -> void:
+func update(k: int, speed: float, around: bool) -> void:
 	_clock += 1
-	var window := _window(k, speed, wrap)
+	var window := _window(k, speed, around)
 	for i in window.size():
 		var f := file_for(window[i])
 		if f != null:

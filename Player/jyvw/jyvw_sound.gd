@@ -224,6 +224,7 @@ func advance(delta: float, speed: float, time: float, at: float) -> float:
 		return step
 	var heard := _out.get_playback_position() + (AudioServer.get_time_since_last_mix() - _latency) * speed
 	if not is_equal_approx(speed, 1.0):
+		@warning_ignore("integer_division")
 		heard -= float(FFT - FFT / OVERSAMPLING) / AudioServer.get_mix_rate() * speed
 	var off := heard - at
 	if absf(off) > 0.25:                       # the picture was held up: catch up

@@ -354,15 +354,15 @@ func _update_film() -> void:
 		_strShown = _version_of(f)[1]
 		_intShown = _version_of(f)[0]
 	# the file on screen, then the next ones, so a cut only has to swap buffers
-	var ready: Array = [file]
+	var keep: Array = [file]
 	var next := k
 	for i in 3:
 		var nf := film.file_for(next) if next >= 0 else null
-		if nf != null and not ready.has(nf):
-			ready.append(nf)
+		if nf != null and not keep.has(nf):
+			keep.append(nf)
 		if next >= 0:
 			next = film.next_scene(next, -1 if speed < 0.0 else 1, loop)
-	RenderingServer.call_on_render_thread(renderer.keep_files.bind(ready))
+	RenderingServer.call_on_render_thread(renderer.keep_files.bind(keep))
 
 
 func _show_scene(f: JyvwFile) -> void:
@@ -870,13 +870,13 @@ func clear_lut() -> void:
 	_lut_dirty = true
 
 
-func _set_lut(res: Dictionary, name: String) -> void:
+func _set_lut(res: Dictionary, lut_name: String) -> void:
 	if res.has("error"):
 		push_warning("[jyvw] colour correction: " + res.error)
 		_flash_message("Colour correction: " + res.error)
 		return
 	_lut = res
-	_lut["name"] = name
+	_lut["name"] = lut_name
 	_lut_dirty = true
 	print("[jyvw] colour correction: %s" % lut_description())
 
