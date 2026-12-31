@@ -111,6 +111,7 @@ static func _from_cube(path: String) -> Dictionary:
 			vals.append(parts[0]); vals.append(parts[1]); vals.append(parts[2])
 	var want := n if one_d else n * n * n
 	if n < 2 or vals.size() < want * 3:
+		@warning_ignore("integer_division")
 		return {"error": "%s: expected %d entries, found %d" % [path.get_file(), want, vals.size() / 3]}
 	if lo != Vector3.ZERO or hi != Vector3.ONE:
 		print("[jyvw] note: %s has a domain other than 0..1; it is used as 0..1" % path.get_file())

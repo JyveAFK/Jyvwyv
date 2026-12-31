@@ -223,6 +223,7 @@ func _shows_at(intBlock: int, t: float) -> bool:
 ## Runs of neighbouring blocks that can show at time t: (first blob, blob count) each.
 func _runs_at(t: float) -> Array[Vector2i]:
 	var vc2RunArray: Array[Vector2i] = []
+	@warning_ignore("integer_division")
 	var intMaxBlocks := MAX_GROUPS * SLICE_GROUP / JyvwFile.BLOCK
 	var intBlocks := _vc2BlockSpanArray.size()
 	var intBlock := 0

@@ -1119,6 +1119,7 @@ static func _logit(c: float) -> float:
 static func folder_entries(dir: String) -> Dictionary:
 	if dir.get_extension().to_lower() == "jyvwlist":
 		return _list_entries(dir)
+	var out := []
 	var man_path := dir.path_join("manifest.json")
 	var scenes_path := dir.path_join("scenes.json")
 	if FileAccess.file_exists(man_path):
@@ -1127,7 +1128,6 @@ static func folder_entries(dir: String) -> Dictionary:
 			return {"error": "%s is not a JyveWyve stream manifest" % man_path}
 		if man.get("encoding", "binary") != "binary":
 			return {"error": "%s: base64 streams are for the web player; split it again without --base64" % dir}
-		var out := []
 		for e in man.parts:
 			out.append({"path": dir.path_join(e.file), "label": e.file, "start": float(e.start)})
 		return {"entries": out, "stream": true, "duration": float(man.duration), "loop": bool(man.get("loop", false))}
@@ -1135,7 +1135,6 @@ static func folder_entries(dir: String) -> Dictionary:
 		var info = JSON.parse_string(FileAccess.get_file_as_string(scenes_path))
 		if typeof(info) != TYPE_DICTIONARY or not info.has("scenes"):
 			return {"error": "%s is not an encode.py scene list" % scenes_path}
-		var out := []
 		var missing := []
 		var found := {}        # folder -> the versions in it
 		for sc in info.scenes:
@@ -1158,18 +1157,17 @@ static func folder_entries(dir: String) -> Dictionary:
 	var all := versions_in(dir)
 	var names: Array = all.keys()
 	names.sort_custom(func(a, b): return a.naturalnocasecmp_to(b) < 0)
-	var out := []
 	for f in names:
 		out.append({"path": dir.path_join(f), "label": f, "versions": all[f]})
 	return {"entries": out, "stream": false}
 
 
 ## A .jyvwlist (written by Encode/lowdetail.py): files in playing order with their versions.
-static func _list_entries(path: String) -> Dictionary:
-	var info = JSON.parse_string(FileAccess.get_file_as_string(path))
+static func _list_entries(list_path: String) -> Dictionary:
+	var info = JSON.parse_string(FileAccess.get_file_as_string(list_path))
 	if typeof(info) != TYPE_DICTIONARY or info.get("format", "") != "jyvw-list":
-		return {"error": "%s is not a JyveWyve list" % path}
-	var dir := path.get_base_dir()
+		return {"error": "%s is not a JyveWyve list" % list_path}
+	var dir := list_path.get_base_dir()
 	var out := []
 	for e in info.files:
 		var versions := {}
