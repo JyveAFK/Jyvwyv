@@ -38,6 +38,8 @@ var _out := AudioStreamPlayer.new()
 var _thread: Thread
 var _loading_path := ""
 var _length := 0.0
+var _sized := ""                   ## the file _bytes is the size of
+var _bytes := 0
 var _synced := false               ## playing from the right place
 var _shift := 0.0                  ## where the sound is relative to the clip's time
 var _settle := 0.0                 ## seconds until its position can be relied on
@@ -168,6 +170,17 @@ func _loaded(stream: AudioStreamOggVorbis) -> void:
 	_out.stream = stream               # this stops the one before
 	_out.stream_paused = false
 	_synced = false
+
+
+## What is playing: {bytes, length, low}, or {} without sound.
+func info() -> Dictionary:
+	if _out.stream == null or _length <= 0.0:
+		return {}
+	if _sized != _loading_path:
+		_sized = _loading_path
+		var fa := FileAccess.open(_sized, FileAccess.READ)
+		_bytes = fa.get_length() if fa != null else 0
+	return {"bytes": _bytes, "length": _length, "low": _loading_path == files.get("low", "")}
 
 
 func is_ready() -> bool:

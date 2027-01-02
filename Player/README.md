@@ -21,11 +21,13 @@ folder can also be given on the command line: `godot --path . -- /path/to/clip.j
 | Left / Right | step one source frame (hold Shift for 1/10 frame) |
 | Up / Down | speed x2 / /2 (Shift: 5% steps) |
 | R | play backwards |
-| 1-6 | render width 160 / 320 / 640 / 1280 / 1920 / 3840 |
+| 1 | show / hide the list of keys |
+| 2 | show / hide the data rates (see below) |
+| Shift + 1-6 | render width 160 / 320 / 640 / 1280 / 1920 / 3840 |
 | 0 | render at on-screen size |
 | F | toggle nearest / linear display filter (nearest shows the true render resolution) |
 | [ / ] | sharpen less / more (0 = off; 0.5 is light). Also the `sharpen` property and a slider in the debug panel |
-| H | toggle HUD |
+| H | show / hide the status text (the key list and data rates stay as they are) |
 | Home | restart |
 | L | loop on / off (on by default): at the end, start again; a folder goes back to its first file. Off: stops at the end, and Space plays it again from the start |
 | V | sound on / off |
@@ -127,6 +129,23 @@ there are.
 
 From a script: `level` (100 = the original, 25 = `_low25`), `level_colour` (`"16"`,
 `"8"`, `"4"` or `"mixed"`), `auto_level` and `set_level()`.
+
+## Data rates (2)
+
+Press **2** to see what the version on screen costs:
+
+- **Video now**: an estimate of how much data this moment takes. A file is loaded whole, so each
+  blob's equal share of it is spread over the time that blob is on screen.
+- **This scene** (or the whole file): its size, its rate (size divided by length), and the change from the
+  version you played before.
+- **Whole film**: every scene in the version you picked, and the size at full detail.
+- **Sound**: the sound file that is playing, high or low.
+- **Versions of this scene**: size, rate and share of the original for every version there is, with the
+  one on screen highlighted.
+
+Rates are at normal speed, whatever the playback speed. Mb/s and kb/s are bits per second (1 Mb = 1,000,000 bits);
+MB and KB are file sizes (1 MB = 1,048,576 bytes). Press **H** to hide the status text and keep only the rates.
+From a script: `show_rates`, `show_keys` and `show_hud`.
 
 ## Black bars and greyscale files
 
@@ -271,6 +290,7 @@ jyvw/jyvw_renderer.gd      RenderingDevice resources + per-frame dispatch (reusa
 jyvw/jyvw_slice_bin.glsl   pass 1: slice each blob at t (applying its group track), bin it into 16x16 tiles
 jyvw/jyvw_raster.glsl      pass 2: per tile, sum(w*rgb)/sum(w) into an RGBA8 texture
 jyvw/jyvw_player.gd        player Control: playback, input, HUD, drag-and-drop, folders, versions, bars, sharpening
+jyvw/jyvw_rates.gd         data rates (2): the version on screen, the whole film, and every version of the scene
 jyvw/jyvw_debug.gd         debug panel, blob inspector + trail, timeline, GPU timings, blob selection and editor
 jyvw/jyvw_picture.gd       picture panel (C): brightness, contrast, saturation, colour correction, posterise
 jyvw/jyvw_lut.gd           loads colour correction gradients and 3D LUTs (images, .cube, Godot textures)

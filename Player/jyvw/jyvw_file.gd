@@ -70,6 +70,7 @@ var matte := {}                          ## black bars cropped off: full_w, full
 ## Folder playback: the files joined end to end, [{label, path, start, length}]
 var segments: Array = []
 var block_spans := PackedVector2Array()  ## when each block of blobs shows, see block_span
+var data_rates := PackedFloat32Array()   ## bits per second over the file, empty until JyvwRates needs it
 
 const GREY_DROP := [17, 18, 20, 21]      ## fields greyscale files leave out (green/blue colour and rate)
 
@@ -692,6 +693,11 @@ func live_histogram(bins: int) -> PackedInt32Array:
 ## Byte stride of one 16/32-bit data column in gpu_bytes.
 func _data_stride() -> int:
 	return (count + (count & 1)) * 2 if compact else count * 4
+
+
+## The stored log of every blob's sigma in time (16-bit when compact, else 32-bit floats).
+func log_st_bytes() -> PackedByteArray:
+	return gpu_bytes.slice(_col_offset(6, 0), _col_offset(6, 0) + _data_stride())
 
 
 ## Byte offset of column c (0-5 f32, 6-23 data, 24 parent) for blob i, and its width.

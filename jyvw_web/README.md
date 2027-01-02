@@ -98,6 +98,17 @@ between them. Auto stays within the chosen setting. A file without it plays mixe
 
 A dropdown entry works too: `<option value="stream:streams/film/film.jyvwlist">Film</option>`.
 
+## Keys and data rates
+
+**1** shows the list of keys on the video and **2** the data rates; the buttons at the top right do the same.
+
+The data rates are for the version on screen: an estimate for this moment, the scene's size and rate with
+the change from the version before, the whole film in the version you picked, and the sound. A table compares every version of the
+scene. Rates are at normal speed. "Now" spreads each blob's equal share of its file over the time the blob is on screen.
+
+**Downloaded** is what has arrived so far, versions that were replaced or given up included. The video part is
+counted. The sound part is worked out from how many seconds of it the browser holds.
+
 ## What the page does with a stream
 
 It reads `manifest.json`, fetches the parts needed for the current time, starts

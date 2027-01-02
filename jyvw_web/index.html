@@ -63,7 +63,31 @@ h1 span { color: var(--accent); }
 
 .main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; min-height: 0; }
 
+header .toggles { margin-left: auto; display: flex; gap: 8px; }
+header .toggles button { min-height: 30px; padding: 4px 10px; }
+header .toggles button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+
 /* ---- stage ---- */
+.stage-wrap { position: relative; display: grid; min-width: 0; min-height: 0; }
+/* on the video: the list of keys (1) and the data rates (2) */
+.huds {
+  position: absolute; inset: 10px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  overflow: auto; pointer-events: none;
+}
+.hud {
+  pointer-events: auto; flex: none; max-width: 100%; display: flex; flex-wrap: wrap; gap: 8px 28px; padding: 10px 12px;
+  background: #0b0c0fd9; color: #e6e8ee; border-radius: 8px;
+  font: 500 12px/1.5 var(--font-mono); font-variant-numeric: tabular-nums;
+}
+.hud > div { max-width: 100%; overflow-x: auto; }
+.hud h2 { font: 600 13px/1.5 var(--font-body); margin: 0; }
+.hud p { margin: 4px 0 0; color: #9aa2b3; font: 400 12px/1.4 var(--font-body); }
+.hud table { border-collapse: collapse; }
+.hud td { padding: 0 14px 0 0; white-space: nowrap; }
+.hud td:last-child { padding-right: 4px; }
+.hud td:first-child { padding-left: 4px; }
+.hud td.num { text-align: right; }
+.hud tr.on { background: #3446c9; }
 .stage {
   position: relative; min-width: 0; min-height: 320px;
   background: var(--stage); border-radius: 10px; border: 1px solid var(--stage-line);
@@ -149,12 +173,30 @@ dl.info dd { margin: 0; text-align: right; font: 500 12px var(--font-mono); font
   <header>
     <h1>Jyve<span>Wyve</span> Web Player</h1>
     <p class="tagline">Plays <code>.jyvw</code> blob video in the browser at any size and speed.</p>
+    <div class="toggles">
+      <button id="keys-btn" aria-pressed="false" title="Show or hide the list of keys (1)">Keys</button>
+      <button id="rates-btn" aria-pressed="false" title="Show or hide the data rates (2)">Data rates</button>
+    </div>
   </header>
 
   <div class="main">
-    <div class="stage" id="stage">
-      <div class="stage-inner"><canvas id="view" width="320" height="180" aria-label="Video"></canvas></div>
-      <div class="overlay" id="overlay">Loading…</div>
+    <div class="stage-wrap" id="stage-wrap">
+      <div class="stage" id="stage">
+        <div class="stage-inner"><canvas id="view" width="320" height="180" aria-label="Video"></canvas></div>
+        <div class="overlay" id="overlay">Loading…</div>
+      </div>
+      <div class="huds">
+        <div class="hud" id="rates" hidden><div id="rates-now"></div><div id="rates-versions"></div></div>
+        <div class="hud" id="keys" hidden>
+          <table>
+            <tr><td>1</td><td>this list</td></tr>
+            <tr><td>2</td><td>data rates</td></tr>
+            <tr><td>Space</td><td>play / pause</td></tr>
+            <tr><td>M or V</td><td>sound on / off</td></tr>
+            <tr><td>Shift+V</td><td>high / low sound</td></tr>
+          </table>
+        </div>
+      </div>
     </div>
 
     <aside class="panel">
@@ -772,7 +814,55 @@ for (const p of Object.values(passes)) {
   p.scene.add(p.mesh);
 }
 
-function makeGPU(clip) {
+// Bits per second over the length of a file, in equal steps. A file is loaded whole, so this is
+// an estimate: each blob's equal share of it is spread over the time the blob shows. The average
+// is the file's own rate. Same as rate_curve in Player/jyvw/jyvw_rates.gd.
+const RATE_STEP = 0.25;
+function rateCurve(clip, length) {
+  const { h, n, c } = clip;
+  if (!(length > 0)) return null;
+  const bins = Math.min(Math.max(Math.ceil(length / RATE_STEP), 1), 40000), step = length / bins;
+  const part = new Float64Array(bins), change = new Float64Array(bins + 1);
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    let reach = 3 * Math.exp(c.logSt[i]);
+    const ts = clip.tStart[i], peak = ts + clip.t0Rel[i], spans = [];
+    if (h.loop) {
+      reach = Math.min(reach, length / 2);
+      const from = (((peak - reach) % length) + length) % length, to = from + 2 * reach;
+      spans.push([from, Math.min(to, length)]);
+      if (to > length) spans.push([0, to - length]);
+    } else spans.push([Math.max(ts, peak - reach, 0), Math.min(ts + clip.tEndRel[i], peak + reach, length)]);
+    const shows = spans.reduce((a, [from, to]) => a + Math.max(to - from, 0), 0);
+    if (!(shows > 0)) continue;
+    total++;
+    for (const [from, to] of spans) {
+      if (to <= from) continue;
+      const a = from / step, b = to / step, perStep = step / shows;
+      const first = Math.min(Math.floor(a), bins - 1), last = Math.min(Math.floor(b), bins - 1);
+      if (first === last) part[first] += (b - a) * perStep;
+      else {
+        part[first] += (first + 1 - a) * perStep;
+        part[last] += (b - last) * perStep;
+        change[first + 1] += perStep;
+        change[last] -= perStep;
+      }
+    }
+  }
+  const out = new Float32Array(bins), scaleBy = clip.bytes * 8 / Math.max(total, 1) / step;
+  let whole = 0;
+  for (let b = 0; b < bins; b++) { whole += change[b]; out[b] = (whole + part[b]) * scaleBy; }
+  return { length, loop: h.loop, v: out };
+}
+function rateAt(curve, t) {
+  if (!curve) return 0;
+  if (curve.loop) t = ((t % curve.length) + curve.length) % curve.length;
+  else if (t > curve.length) return 0;
+  return curve.v[Math.min(Math.max(Math.floor(t / curve.length * curve.v.length), 0), curve.v.length - 1)];
+}
+
+// length: how long the file shows, for its data rate (a stream's part shows on after its end)
+function makeGPU(clip, length = clip.h.duration) {
   const { n, c } = clip;
   const geo = new THREE.InstancedBufferGeometry();
   geo.setAttribute("corner", new THREE.Float32BufferAttribute([-3, -3, 3, -3, -3, 3, 3, 3], 2));
@@ -800,7 +890,7 @@ function makeGPU(clip) {
     groupTex = new THREE.DataTexture(data, 3, G, THREE.RGBAFormat, THREE.FloatType);
     groupTex.needsUpdate = true;
   }
-  return { geo, groupTex, G, n, period: clip.h.loop ? clip.h.duration : 0, light: clip.light,
+  return { geo, groupTex, G, n, period: clip.h.loop ? clip.h.duration : 0, light: clip.light, rates: rateCurve(clip, length),
            dispose() { geo.dispose(); if (groupTex) groupTex.dispose(); } };
 }
 
@@ -942,7 +1032,7 @@ function streamMedia(man, source, name) {
           const buf = await fetchPart(source, p.e.file);
           downloaded += buf.byteLength;
           const clip = await parseJyvw(buf);
-          p.gpu = makeGPU(clip);
+          p.gpu = makeGPU(clip, h.loop ? clip.h.duration : Math.max(p.e.reach - p.e.start, p.e.length));
           p.state = "ready";
         } catch (err) {
           p.state = "error";
@@ -1067,6 +1157,8 @@ function listMedia(list, source, name) {
     levels: [...new Set(parts.flatMap((p) => p.variants.map((v) => v.level)))].sort((a, b) => b - a),
     colours: COLOURS.filter((c) => parts.some((p) => p.variants.some((v) => v.colour === c))),
     soundAt(t) { const p = partAt(t); return p.soundStart + t - p.start; },
+    partAt: (t) => partAt(sliceTimeOf(h, t)),
+    fullBytes: parts.reduce((a, p) => a + p.variants.at(-1).bytes, 0),
     sizeAt: (level) => parts.reduce((a, p) => a + (setOf(p).find((v) => v.level >= level) || setOf(p).at(-1)).bytes, 0),
     get downloaded() { return downloaded; },
     get rate() { return rate; },
@@ -1175,6 +1267,7 @@ let slowUntil = 0;
 function urlSource(manifestUrl) {
   const base = new URL(".", new URL(manifestUrl, location.href));
   return {
+    remote: true,
     async get(file, onBytes = () => {}, signal = undefined) {
       // names can hold characters that mean something in an address (# or ?)
       const r = await fetch(new URL(file.split("/").map(encodeURIComponent).join("/"), base), { signal });
@@ -1226,6 +1319,7 @@ const sound = {
   // element, once a click has touched it (prime)
   pool: [new Audio(), new Audio()],
   tracks: [], guess: false, el: null, track: null, ready: false, next: null, choice: "auto", low: false,
+  fetched: 0,                     // about how many bytes of the sound have arrived, earlier tracks included
   synced: false, blocked: false, shift: 0, waiting: 0, settle: 0, retryAt: 0, stalled: 0, changed: 0,
   close() {
     this.drop(this); this.drop(this.next);
@@ -1233,8 +1327,17 @@ const sound = {
                           synced: false, waiting: 0, settle: 0, retryAt: 0, stalled: 0, changed: 0 });
     this.show();
   },
+  // about how much of one track has arrived: the browser only says which seconds it holds
+  arrived(s) {
+    const b = s?.el?.buffered, d = s?.el?.duration;
+    if (!b || !(d > 0) || !isFinite(d) || !s.track?.bytes) return 0;
+    let secs = 0;
+    for (let k = 0; k < b.length; k++) secs += b.end(k) - b.start(k);
+    return s.track.bytes * Math.min(secs / d, 1);
+  },
   drop(s) {
     if (!s?.el) return;
+    this.fetched += this.arrived(s);
     s.stop.abort();
     s.el.pause(); s.el.removeAttribute("src"); s.el.load();
     if (s.url?.startsWith("blob:")) URL.revokeObjectURL(s.url);
@@ -1297,7 +1400,7 @@ const sound = {
     }, { signal });
     el.addEventListener("canplay", () => {
       if (this.next !== next || next.partial) return;
-      const old = { el: this.el, url: this.url, stop: this.stop };
+      const old = { el: this.el, url: this.url, stop: this.stop, track: this.track };
       this.next = null;
       Object.assign(this, { el, track, stop, url: next.url, ready: true, synced: false, waiting: 0, retryAt: 0 });
       this.drop(old);
@@ -1442,7 +1545,78 @@ function setOverlay(msg, isError = false) {
   overlay.hidden = !msg; overlay.textContent = msg || ""; overlay.classList.toggle("error", isError);
 }
 
-function kb(b) { return b < 1024 * 1024 ? (b / 1024).toFixed(1) + " KB" : (b / 1048576).toFixed(2) + " MB"; }
+function kb(b) {
+  return b < 1 << 20 ? (b / 1024).toFixed(1) + " KB" : b < 1 << 30 ? (b / (1 << 20)).toFixed(2) + " MB" : (b / (1 << 30)).toFixed(2) + " GB";
+}
+function mbs(bits) { return bits >= 999500 ? (bits / 1e6).toFixed(2) + " Mb/s" : Math.round(bits / 1e3) + " kb/s"; }
+
+// ---------------------------------------------------------------- data rates (2)
+// What the version on screen costs, next to every other version of the same scene. Sizes are the
+// files' own, and rates are at normal speed whatever the playback speed. Only "now" is an estimate.
+const rates = {
+  // picked, left: {level, colour}, the version that plays and the one before it. By hand that is the
+  // one asked for, as another may fill in while it loads
+  on: false, last: 0, picked: null, left: null,
+  reset() { this.picked = null; this.left = null; this.last = 0; },
+  name: (v) => levelName(v.level) + (v.colour && media.colours?.length > 1 ? ` ${v.colour === "mixed" ? "mixed" : v.colour + "-bit"}` : ""),
+  table: (rows, at = -1) => `<table>${rows.map((r, i) => `<tr${i === at ? ' class="on"' : ""}>` +
+    r.map((c, k) => `<td${k === 1 || k === 2 ? ' class="num"' : ""}>${c}</td>`).join("") + "</tr>").join("")}</table>`,
+  // list: what is being drawn, null while it is still loading
+  update(now, list) {
+    const v = media.kind === "list" ? media.shown : null;
+    const same = (a, b) => a?.level === b?.level && a?.colour === b?.colour;
+    const pick = levelChoice === "auto" ? v : { level: levelChoice, colour: levelChoice < FULL ? colourChoice : "" };
+    if (v && !same(pick, this.picked)) { this.left = this.picked; this.picked = { level: pick.level, colour: pick.colour }; this.last = 0; }
+    if (!this.on || now - this.last < 250) return;
+    this.last = now;
+    const still = span() <= 0, rows = [], t = sliceTimeOf(media.h, time);
+    const row = (what, bytes, secs, note = "") => rows.push([what, secs > 0 ? mbs(bytes * 8 / secs) : "", kb(bytes), note]);
+    if (!still) rows.push(["Video now", list ? "~" + mbs(list.reduce((a, it) => a + rateAt(it.gpu.rates, it.t), 0)) : "…", "", ""]);
+    let title = "Full", versions = "";
+    if (media.kind === "list") {
+      const p = media.partAt(time), here = p.variants.includes(v) ? v : null;
+      title = (here ? this.name(here) : "Loading…") + (levelChoice === "auto" && media.levels.length > 1 ? ", auto" : "");
+      if (here) {
+        const other = this.left && p.variants.find((x) => same(x, this.left));
+        const more = other ? here.bytes - other.bytes : 0;
+        row("This scene", here.bytes, p.length, other && other !== here
+          ? `${more < 0 ? "down" : "up"} ${still ? kb(Math.abs(more)) : mbs(Math.abs(more) * 8 / p.length)} from ${this.name(other)}` : "");
+      }
+      // the whole film in the version that was picked (in Auto: in the one on screen)
+      const level = levelChoice === "auto" ? v?.level : levelChoice;
+      if (level && !still) {
+        const notes = [];
+        if (v && level !== v.level) notes.push(`at ${levelName(level)}`);
+        if (level < FULL) notes.push(`full: ${kb(media.fullBytes)}`);
+        row("Whole film", media.sizeAt(level), span(), notes.join(", "));
+      }
+      if (p.variants.length > 1) {
+        const all = [...p.variants].sort((a, b) => b.level - a.level || COLOURS.indexOf(a.colour) - COLOURS.indexOf(b.colour));
+        const full = all[0].level === FULL ? all[0].bytes : 0;
+        versions = "<h2>Versions of this scene</h2>" + this.table(all.map((x) => [this.name(x), p.length > 0 ? mbs(x.bytes * 8 / p.length) : "",
+          kb(x.bytes), full ? `${Math.round(100 * x.bytes / full)}%` : ""]), all.indexOf(here));
+      }
+    } else if (media.kind === "stream") {
+      title = "Stream";
+      const p = media.parts.findLast((p) => p.e.start <= t + 1e-6) || media.parts[0];
+      row(`Part ${p.i + 1} of ${media.parts.length}`, p.e.bytes, p.e.length);
+      row("Whole film", media.bytes, span());
+    } else {
+      title = "File";
+      row("Whole file", media.bytes, span());
+    }
+    if (sound.ready && sound.track.bytes) row(`Sound, ${sound.track.level}`, sound.track.bytes, sound.el.duration, sound.el.muted ? "muted" : "");
+    const picture = media.downloaded ?? media.bytes, heard = sound.fetched + sound.arrived(sound) + sound.arrived(sound.next);
+    rows.push([media.remote ? "Downloaded" : "Read from disk", "", kb(picture + heard), heard ? `video ${kb(picture)}, sound ~${kb(heard)}` : ""]);
+    $("rates-now").innerHTML = `<h2>${title}</h2>${this.table(rows)}<p>${still ? "A still image: size only." : "At normal speed. ~ is an estimate."}</p>`;
+    $("rates-versions").innerHTML = versions;
+  },
+};
+function showHud(what, on) {
+  if (what === "rates") { rates.on = on; rates.last = 0; }
+  $(what).hidden = !on;
+  $(what + "-btn").setAttribute("aria-pressed", String(on));
+}
 function fillInfo() {
   const h = media.h;
   const rows = [
@@ -1553,17 +1727,19 @@ function setMedia(m) {
   media = m;
   time = 0;
   sound.close();
+  sound.fetched = 0;
+  rates.reset();
   const still = m.h.duration <= 0;
   $("scrub").disabled = still; $("play").disabled = still;
   fillLevels(); fillInfo(); layout(); updateTime(0);
   dirty = true;
 }
 
-async function loadBuffer(buf, name) {
+async function loadBuffer(buf, name, remote = false) {
   setOverlay("Decoding…");
   const t0 = performance.now();
   const parsed = await parseJyvw(buf);
-  setMedia(fileMedia(parsed, name));
+  setMedia(Object.assign(fileMedia(parsed, name), { remote }));
   setOverlay("");
   setStatus(`${name}: ${parsed.n.toLocaleString()} blobs, decoded in ${(performance.now() - t0).toFixed(0)} ms`);
 }
@@ -1574,7 +1750,7 @@ async function loadUrl(url, name) {
     const r = await fetch(url);
     if (!r.ok) throw new Error(`Couldn't load ${name} (HTTP ${r.status}).`);
     const buf = url.endsWith(".txt") ? b64ToBuffer(await r.text()) : await r.arrayBuffer();
-    await loadBuffer(buf, name);
+    await loadBuffer(buf, name, true);
     const at = new URL(url, location.href);
     if (/\.jyvw$/.test(at.pathname)) {
       const m = media, tracks = await findTracks(at.origin + soundBase(at.pathname));
@@ -1597,13 +1773,16 @@ async function openSound(man, source, listName) {
 async function openStream(man, source, name, listName = "") {
   if (man.format === "jyvw-list") {
     const m = listMedia(man, source, name);
+    m.remote = !!source.remote;
     setMedia(m);
     setOverlay("Buffering…");
     setStatus(`${name}: ${m.parts.length} file${m.parts.length > 1 ? "s" : ""}, versions: ${m.levels.map(levelName).join(", ")}`);
     openSound(man, source, listName);
     return;
   }
-  setMedia(streamMedia(man, source, name));
+  const m = streamMedia(man, source, name);
+  m.remote = !!source.remote;
+  setMedia(m);
   setOverlay("Buffering…");
   setStatus(`${name}: streaming ${man.parts.length} parts (${kb(man.bytes)} in all); playback starts once the first part arrives`);
   openSound(man, source, "");
@@ -1684,9 +1863,10 @@ $("level").addEventListener("change", (e) => {
   levelChoice = e.target.value === "auto" ? "auto" : +e.target.value;
   dirty = true;
 });
-stage.addEventListener("dragover", (e) => { e.preventDefault(); stage.classList.add("dragging"); });
-stage.addEventListener("dragleave", () => stage.classList.remove("dragging"));
-stage.addEventListener("drop", (e) => {
+const wrap = $("stage-wrap");
+wrap.addEventListener("dragover", (e) => { e.preventDefault(); stage.classList.add("dragging"); });
+wrap.addEventListener("dragleave", () => stage.classList.remove("dragging"));
+wrap.addEventListener("drop", (e) => {
   e.preventDefault(); stage.classList.remove("dragging");
   loadFiles(e.dataTransfer.files);
 });
@@ -1697,10 +1877,18 @@ document.addEventListener("keydown", (e) => {
       if (!$("sound-level").hidden) sound.choose(sound.track?.level === "low" ? "high" : "low");
     } else $("mute").click();
   }
+  const digit = /^(?:Digit|Numpad)([12])$/.exec(e.code)?.[1];
+  // not while typing, or in a list where the digit picks an entry (the 16-bit colours)
+  if (digit && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !e.repeat && !(e.target instanceof HTMLInputElement && e.target.type === "text")
+      && !(e.target instanceof HTMLSelectElement && [...e.target.options].some((o) => o.text.startsWith(digit)))) {
+    const what = digit === "1" ? "keys" : "rates";
+    showHud(what, $(what).hidden);
+  }
   if (e.code === "Space" && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLSelectElement)) {
     e.preventDefault(); if (media && span() > 0) setPlaying(!playing);
   }
 });
+for (const what of ["keys", "rates"]) $(what + "-btn").addEventListener("click", () => showHud(what, $(what).hidden));
 for (const kind of ["pointerup", "keydown"]) document.addEventListener(kind, () => sound.unblock(), true);
 $("volume").addEventListener("input", (e) => {
   if (sound.el) sound.el.volume = e.target.value / 100;
@@ -1785,6 +1973,7 @@ function frame(now) {
         dirty = false;
       }
     }
+    rates.update(now, list);
     if (!going) sound.pause();
     sound.auto(now);
     if (dt > 0) fpsAvg = fpsAvg ? fpsAvg * 0.95 + 0.05 / dt : 1 / dt;

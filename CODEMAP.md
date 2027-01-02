@@ -61,13 +61,14 @@ comparison), and `make_*_clip.py`
 | File | What it does |
 |---|---|
 | `main.tscn` | The scene: one `JyvwPlayer` node |
-| `jyvw/jyvw_player.gd` | `JyvwPlayer` Control: playback, keys, HUD, drag-and-drop, folders (`_start_film`, `_update_film`), low-detail versions by hand or Auto and their colour settings (`set_level`, `step_colour`, `_auto_level`), zoom, black bars, loop, sharpening. Owns the renderer, debug panel and picture panel |
+| `jyvw/jyvw_player.gd` | `JyvwPlayer` Control: playback, keys, HUD, key list (`KEYS`), drag-and-drop, folders (`_start_film`, `_update_film`), low-detail versions by hand or Auto and their colour settings (`set_level`, `step_colour`, `_auto_level`), zoom, black bars, loop, sharpening. Owns the renderer, debug panel and picture panel |
 | `jyvw/jyvw_film.gd` | `JyvwFilm`: a folder or `.jyvwlist` played scene by scene: loads the next scenes in background threads, lets go of passed ones, picks each scene's version |
 | `jyvw/jyvw_file.gd` | `JyvwFile`: reads `.jyvw` into the GPU column layout, lists what a folder plays (`folder_entries`), joins folders into one clip (`load_folder`: stream folders and the offline renderer), blob queries, editing with undo, `save_as` |
 | `jyvw/jyvw_sound.gd` | `JyvwSound`: finds and plays the sound of a clip or film, high or low; the player's clock follows it (`advance`) |
 | `jyvw/jyvw_renderer.gd` | `JyvwRenderer`: runs the two compute passes, changing files without a hitch (`keep_files`, `show_file`), light buffer, LUT textures, picking, offline read-back |
 | `jyvw/jyvw_slice_bin.glsl` | Pass 1: slice each blob at t and bin it into 16×16 tiles |
 | `jyvw/jyvw_raster.glsl` | Pass 2: blend each tile's blobs; light track, picture adjustments, debug views |
+| `jyvw/jyvw_rates.gd` | `JyvwRates`: the data rates (key 2) of the version on screen, the film and every version of the scene; `rate_curve` is mirrored by `rateCurve` in the web page |
 | `jyvw/jyvw_debug.gd` | `JyvwDebug`: debug panel, blob inspector, timeline, selection and blob editor |
 | `jyvw/jyvw_picture.gd` | `JyvwPicture`: the C panel (brightness, contrast, saturation, LUT, greyscale, posterise) |
 | `jyvw/jyvw_lut.gd` | `JyvwLut`: loads 1D gradients and 3D LUTs (images, `.cube`, Godot textures) |
@@ -84,7 +85,7 @@ texture. Needs the Forward+ renderer (compute shaders).
 
 `index.html` is the whole web player: parsing (`parseJyvw`), the light track,
 three.js shaders, file and stream sources (`fileMedia`, `streamMedia`, and `listMedia` for
-`.jyvwlist` files with low-detail versions, by hand or by download speed), the soundtrack (`sound`), UI. Loads three.js and fzstd from
+`.jyvwlist` files with low-detail versions, by hand or by download speed), the soundtrack (`sound`), the data rates (`rates`), UI. Loads three.js and fzstd from
 jsDelivr. `samples/` holds base64 copies of clips (`.jyvw.txt`) two stream folders and `levels/`, a
 `.jyvwlist` with low-detail versions.
 
