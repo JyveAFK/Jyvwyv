@@ -145,7 +145,7 @@ class LowDetail:
                     P.raw[:, M.OP].clamp_(-8, M.OP_MAX)
                     P.raw[:, M.COL].clamp_(-8, 8)
             if it % 200 == 0:
-                self.log(f"[refit] {note}iter {it}/{iters}, loss {float(loss):.4f}")
+                self.log(f"[refit] {note}iter {it}/{iters}, loss {float(loss.detach()):.4f}")
         self.rows = P.raw.detach()
         if self.period > 0:
             self.rows[:, M.T0] = self.rows[:, M.T0].remainder(self.period)
