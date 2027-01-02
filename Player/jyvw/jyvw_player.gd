@@ -5,8 +5,9 @@ extends Control
 ##
 ## Keys: Space play/pause, Left/Right step a frame (Shift = 1/10 frame), Up/Down speed x2 / /2
 ##       (Shift = 5% steps), V sound on/off (Shift = high / low quality),
-##       Ctrl+Up/Down volume, R reverse, 1-6 render width presets (0 = match window), F nearest/linear filter,
-##       H toggle HUD, Home restart, mouse wheel scrubs. Drop a .jyvw file on the window to open it,
+##       Ctrl+Up/Down volume, R reverse, F nearest/linear filter,
+##       1 list of keys, 2 data rates (see JyvwRates), H toggle the status text,
+##       Shift+1-6 render width presets (0 = match window), Home restart, mouse wheel scrubs. Drop a .jyvw file on the window to open it,
 ##       or a folder to play its files in order (an encode.py scene folder, a stream.py folder or
 ##       any folder of .jyvw files); PageUp / PageDown jump between its files.
 ## Low-detail versions (scene_007_low25.jyvw, made by Encode/lowdetail.py): , and . step to a
@@ -32,7 +33,9 @@ extends Control
 @export var loop := true                         ## at the end, start again (a folder: back to its first file); L toggles
 @export var tile_cap := 1024                     ## max blobs per 16x16 tile (raise if HUD shows overflow)
 @export var smooth_filter := true                ## linear upscaling of the rendered texture on screen
-@export var show_hud := true
+@export var show_hud := true                     ## status text (H toggles)
+@export var show_keys := false                   ## list of keys (1 toggles)
+@export var show_rates := false                  ## data rates of the video and sound (2 toggles)
 @export var background := Color.BLACK
 @export_range(0.0, 1.5, 0.05) var sharpen := 0.0   ## light sharpening of the displayed frame (0 = off)
 @export var debug_enabled := false              ## show the debug panel on start (toggle with D)
@@ -63,6 +66,21 @@ extends Control
 
 const WIDTH_PRESETS := [160, 320, 640, 1280, 1920, 3840]
 const ZOOM_MAX := 32.0
+const KEYS := [
+	["1", "this list"], ["2", "data rates"],
+	["H", "status text"], ["Space", "play / pause"],
+	["Left / Right", "step a frame (Shift: 1/10)"], ["Up / Down", "speed x2 / half (Shift: 5% steps)"],
+	["R", "play backwards"], ["Home", "back to the start"],
+	["L", "loop on / off"], ["Mouse wheel", "scrub"],
+	["PageUp / PageDown", "previous / next file of a folder"], [", / .", "smaller / bigger version"],
+	["/", "next colour setting of the low versions"], ["A", "pick the version automatically"],
+	["V", "sound on / off (Shift: high / low)"], ["Ctrl + Up / Down", "volume"],
+	["+ / -, Ctrl + wheel", "zoom"], ["Middle / right drag", "move the zoomed picture"],
+	["Z", "reset the zoom"], ["[ / ]", "sharpen less / more"],
+	["Shift + 1 to 6", "draw 160 to 3840 pixels wide"], ["0", "draw at the window's size"],
+	["F", "smooth / blocky scaling"], ["C", "picture panel"],
+	["D", "debug view and editing"], ["P, M, B, O", "its panel, view, colour bits, outlines"],
+]
 
 var zoom := 1.0                                  ## 1 = whole frame
 var view_centre := Vector2(-1, -1)               ## centre of the view, normalised units (x 0..1, y 0..aspect)
@@ -75,6 +93,8 @@ var time := 0.0                                  ## playback time (in a folder: 
 
 var _view: TextureRect
 var _hud: Label
+var _keys: PanelContainer
+var _rates: JyvwRates
 var _tex := Texture2DRD.new()
 var _stats := {"live": 0, "max_tile": 0, "overflow": 0}
 var _stats_timer := 0.0
@@ -178,12 +198,23 @@ func _ready() -> void:
 	_view.material = _sharpen_mat
 	add_child(_view)
 	add_child(_sound)
+	var column := VBoxContainer.new()
+	column.position = Vector2(12, 8)
+	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_theme_constant_override("separation", 8)
+	add_child(column)
 	_hud = Label.new()
-	_hud.position = Vector2(12, 8)
 	_hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_hud.add_theme_color_override("font_outline_color", Color.BLACK)
 	_hud.add_theme_constant_override("outline_size", 6)
-	add_child(_hud)
+	column.add_child(_hud)
+	_rates = JyvwRates.new()
+	_rates.player = self
+	_rates.visible = false
+	column.add_child(_rates)
+	_keys = _key_list()
+	_keys.visible = show_keys
+	column.add_child(_keys)
 	_debug = JyvwDebug.new()
 	_debug.player = self
 	_debug.visible = debug_enabled
@@ -210,6 +241,20 @@ func _ready() -> void:
 			start = a
 			break
 	open(start)
+
+
+func _key_list() -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	panel.add_theme_stylebox_override("panel", JyvwRates.backdrop())
+	var text := JyvwRates.text_box()
+	var cells := ""
+	for k in KEYS:
+		cells += "[cell][b]%s[/b][/cell][cell]%s[/cell]" % [k[0].replace("[", "[lb]"), k[1]]
+	text.text = "[table=4]%s[/table]" % cells
+	panel.add_child(text)
+	return panel
 
 
 ## Open a .jyvw file, or a folder of them or .jyvwlist (played in order, see JyvwFilm).
@@ -440,11 +485,11 @@ func _loaded(f: JyvwFile, path: String, intLevel: int, strColour: String, keep: 
 		return
 	if not keep:
 		_close_film()
-	_keep_loaded(_version_key(intLevel, strColour), f)
+	_keep_loaded(version_key(intLevel, strColour), f)
 	_intShown = intLevel
 	_strShown = strColour
 	_install(f, path, keep)
-	if _version_key(level, level_colour) != _version_key(intLevel, strColour):           # another version was asked for meanwhile
+	if version_key(level, level_colour) != version_key(intLevel, strColour):           # another version was asked for meanwhile
 		_show_level()
 
 
@@ -459,7 +504,7 @@ func _keep_loaded(key: Array, f: JyvwFile) -> void:
 
 
 ## What tells one version from another: the original has no colour settings.
-func _version_key(intLevel: int, strColour: String) -> Array:
+func version_key(intLevel: int, strColour: String) -> Array:
 	return [intLevel, strColour if intLevel < 100 else ""]
 
 
@@ -488,10 +533,10 @@ func _show_level() -> void:
 		film.set_version(level, level_colour)     # its scenes change over as they load
 	elif not file.deleted.is_empty() or file.edit_count() > 0:
 		_stay()                     # edited while another version was loading
-	elif _dicLoaded.has(_version_key(level, level_colour)):
+	elif _dicLoaded.has(version_key(level, level_colour)):
 		_intShown = level
 		_strShown = level_colour
-		_install(_dicLoaded[_version_key(level, level_colour)], jyvw_path, true)
+		_install(_dicLoaded[version_key(level, level_colour)], jyvw_path, true)
 	else:
 		_load(jyvw_path, true)
 
@@ -702,6 +747,7 @@ func _process(delta: float) -> void:
 		if _picture.visible:
 			_picture.sync()
 	_update_hud()
+	_rates.update(delta)
 	if _debug.visible:
 		_debug.update_frame(_slice, _render_size, _timings)
 
@@ -940,21 +986,20 @@ func _update_hud() -> void:
 	if not segments().is_empty():
 		var k := segment_now()
 		var sg: Dictionary = segments()[k]
-		lines.append("file %d / %d: %s   (starts %.2f s, %.2f s long)   PageUp/PageDown previous/next" % [
+		lines.append("file %d / %d: %s   (starts %.2f s, %.2f s long)" % [
 			k + 1, segments().size(), sg.label, sg.start, sg.length])
 		if _waiting:
 			lines.append("loading %s ..." % sg.label)
 	if _levels.size() > 1:
-		lines.append("version: %s%s   (there are: %s)   , smaller  . bigger  A auto" % [version_name(_intShown, _strShown),
+		lines.append("version: %s%s   (there are: %s)" % [version_name(_intShown, _strShown),
 			", auto" if auto_level else "", ", ".join(_levels.map(level_name))])
 		if _colours.size() > 1:
-			lines.append("colours of the low versions: %s   (there are: %s)   / next" % [colour_name(level_colour),
+			lines.append("colours of the low versions: %s   (there are: %s)" % [colour_name(level_colour),
 				", ".join(_colours.map(colour_name))])
 	if _sound.is_ready():
-		lines.append("sound: %s   %s   V on/off%s  Ctrl+Up/Down volume" % [_sound.path.get_file(),
+		lines.append("sound: %s   %s" % [_sound.path.get_file(),
 			"off" if not sound_on else "%d%%" % roundi(sound_volume * 100.0) if _sound.in_range(speed)
-			else "silent below %sx and above %sx" % [snappedf(sound_min_speed, 0.01), snappedf(sound_max_speed, 0.01)],
-			"  Shift+V high/low" if _sound.has_both() else ""])
+			else "silent below %sx and above %sx" % [snappedf(sound_min_speed, 0.01), snappedf(sound_max_speed, 0.01)]])
 	elif not _sound.error.is_empty():
 		_flash_message("Sound: " + _sound.error)
 		_sound.error = ""
@@ -977,7 +1022,7 @@ func _update_hud() -> void:
 				_flash_message(problem)
 	if _message_time > 0.0:
 		lines.append(_message)
-	lines.append("Space play  <-/-> step (Shift fine)  Up/Down speed (Shift 5%)  R reverse  L loop  1-6/0 res  F filter  [ ] sharpen  C picture  H hud  wheel scrub  Ctrl+wheel or +/- zoom, middle/right-drag pan, Z reset  D debug  P panel")
+	lines.append("1 keys   2 data rates   H hide this")
 	_hud.text = "\n".join(lines)
 
 
@@ -1063,7 +1108,13 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_0:
 				render_width = 0
 			KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6:
-				render_width = WIDTH_PRESETS[event.keycode - KEY_1]
+				if fine:
+					render_width = WIDTH_PRESETS[event.keycode - KEY_1]
+				elif event.keycode == KEY_1:
+					show_keys = not show_keys
+					_keys.visible = show_keys
+				elif event.keycode == KEY_2:
+					show_rates = not show_rates
 			KEY_D:
 				_debug.visible = not _debug.visible
 				debug_enabled = _debug.visible
